@@ -18,6 +18,7 @@ _logger = logging.getLogger(__name__)
 class AccountPayment(models.Model):
     _inherit = "account.payment"
 
+    is_withholding_journal = fields.Boolean(related='journal_id.is_withholding_journal')
     l10n_ve_customer_vat_invoice_id = fields.Many2one(
         'account.move',
         string='Factura de retención IVA',
@@ -86,6 +87,43 @@ class AccountPayment(models.Model):
         currency_field="company_currency_id",
         string="Withholdings"
     )
+
+    def _l10n_ve_withholding_payments_to_zero(self):
+        return self.filtered(lambda payment: (
+            payment.state == 'draft' and payment.is_withholding_journal
+            and (payment.amount or payment.amount_exact)
+        ))
+
+    @api.onchange(
+        'journal_id', 'currency_id', 'date', 'to_pay_move_line_ids',
+        'amount', 'amount_exact', 'counterpart_currency_amount', 'l10n_ve_withholdings_amount',
+    )
+    def _onchange_withholding_journal_amount(self):
+        for payment in self._l10n_ve_withholding_payments_to_zero():
+            payment.update({'amount': 0.0, 'amount_exact': 0.0})
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        payments = super().create(vals_list)
+        to_zero = payments._l10n_ve_withholding_payments_to_zero()
+        if to_zero:
+            to_zero.write({'amount': 0.0, 'amount_exact': 0.0})
+        return payments
+
+    def write(self, vals):
+        if not {'journal_id', 'amount', 'amount_exact'} & vals.keys():
+            return super().write(vals)
+
+        journal = self.env['account.journal'].browse(vals['journal_id']) if 'journal_id' in vals else None
+        withholding_payments = self.filtered(lambda payment: (
+            payment.state == 'draft' and (payment.journal_id if journal is None else journal).is_withholding_journal
+        ))
+        if not withholding_payments:
+            return super().write(vals)
+
+        super(AccountPayment, withholding_payments).write(dict(vals, amount=0.0, amount_exact=0.0))
+        other_payments = self - withholding_payments
+        return super(AccountPayment, other_payments).write(vals) if other_payments else True
 
     @api.constrains("currency_id", "company_id", "l10n_ve_withholding_line_ids")
     def _check_withholdings_and_currency(self):
@@ -419,13 +457,17 @@ class AccountPayment(models.Model):
 
     @api.onchange("l10n_ve_withholdings_amount")
     def _onchange_withholdings(self):
-        for rec in self.filtered(lambda x: not x._is_latam_check_payment()):
+        for rec in self.filtered(lambda payment: (
+            not payment.is_withholding_journal and not payment._is_latam_check_payment()
+        )):
             if rec.company_currency_id.is_zero(rec.l10n_ve_withholdings_amount):
                 continue
             rec.action_adjust_amount_for_difference()
 
     def action_adjust_amount_for_difference(self):
-        payments = self.filtered(lambda payment: not payment.l10n_ve_customer_vat_invoice_id)
+        payments = self.filtered(lambda payment: (
+            not payment.l10n_ve_customer_vat_invoice_id and not payment.is_withholding_journal
+        ))
         return super(AccountPayment, payments).action_adjust_amount_for_difference()
 
     @api.depends(
@@ -695,6 +737,9 @@ class AccountPayment(models.Model):
                 raise UserError(_('La retención calculada supera el saldo pendiente de la factura.'))
 
     def action_post(self):
+        to_zero = self._l10n_ve_withholding_payments_to_zero()
+        if to_zero:
+            to_zero.write({'amount': 0.0, 'amount_exact': 0.0})
         self._check_l10n_ve_customer_vat_payment()
         for payment in self:
             if payment.to_pay_move_line_ids:

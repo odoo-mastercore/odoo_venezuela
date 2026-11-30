@@ -22,7 +22,11 @@
                 <field name="l10n_ve_customer_vat_invoice_id" invisible="not l10n_ve_customer_vat_invoice_id"/>
             </xpath>
             <xpath expr="//field[@name='amount']" position="attributes">
-                <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id" separator=" or "/>
+                <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id or is_withholding_journal" separator=" or "/>
+                <attribute name="force_save">1</attribute>
+            </xpath>
+            <xpath expr="//field[@name='journal_id']" position="before">
+                <field name="is_withholding_journal" invisible="1"/>
             </xpath>
             <xpath expr="//field[@name='journal_id']" position="attributes">
                 <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id" separator=" or "/>
@@ -46,7 +50,7 @@
                 <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id" separator=" or "/>
             </xpath>
             <xpath expr="//field[@name='counterpart_currency_amount']" position="attributes">
-                <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id" separator=" or "/>
+                <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id or is_withholding_journal" separator=" or "/>
             </xpath>
             <xpath expr="//field[@name='user_accounting_rate']" position="attributes">
                 <attribute name="readonly" add="l10n_ve_customer_vat_invoice_id" separator=" or "/>
