@@ -65,7 +65,7 @@ class AccountMove(models.Model):
         compute="_compute_l10n_ve_show_vat_ledger_import_fields",
     )
     l10n_ve_importation_form_number = fields.Char(
-        string="No planilla de importacion",
+        string="N.º de planilla aduanera",
         copy=False,
     )
     l10n_ve_importation_form_date = fields.Date(
