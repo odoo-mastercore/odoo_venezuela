@@ -94,12 +94,21 @@ class AccountPayment(models.Model):
         )
 
     @api.onchange(
-        'journal_id', 'currency_id', 'date', 'to_pay_move_line_ids', 'amount',
+        'currency_id', 'to_pay_move_line_ids', 'amount',
         'force_amount_company_currency', 'l10n_ve_withholdings_amount',
     )
     def _onchange_withholding_journal_amount(self):
         for payment in self._l10n_ve_withholding_payments_to_zero():
             payment.update(self._l10n_ve_zero_withholding_payment_values())
+
+    # Odoo runs each onchange method once per pass; reapply zero after each recalculation.
+    @api.onchange('journal_id')
+    def _onchange_withholding_journal_selected(self):
+        self._onchange_withholding_journal_amount()
+
+    @api.onchange('date')
+    def _onchange_withholding_journal_date(self):
+        self._onchange_withholding_journal_amount()
 
     @api.model_create_multi
     def create(self, vals_list):
