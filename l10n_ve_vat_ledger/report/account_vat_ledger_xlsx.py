@@ -2,6 +2,7 @@
 # For copyright and license notices, see __manifest__.py file in module root
 # directory
 ##############################################################################
+from collections import defaultdict
 from re import search
 from datetime import datetime, timedelta
 from odoo import models, fields, api, _
@@ -11,6 +12,10 @@ import json
 import logging
 
 _logger = logging.getLogger(__name__)
+
+PURCHASE_VAT_BUCKETS = (16, 8, 'additional')
+PURCHASE_VAT_RATES = {16: 16, 8: 8, 15: 'additional', 31: 'additional'}
+PURCHASE_ADDITIONAL_LABEL = 'Alícuota Adicional (15% / 31%)'
 
 class AccountVatLedgerXlsx(models.AbstractModel):
     _name = 'report.l10n_ve_vat_ledger.account_vat_ledger_xlsx'
@@ -126,44 +131,6 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             'total': total,
         }
 
-    def _get_purchase_withholding_signed_amount(self, withholding):
-        """Return withholding amount with sign for purchase VAT ledger.
-
-        Business rule: if withholding is associated to a credit note,
-        amount must be negative.
-        """
-        amount = abs(withholding.amount or 0.0)
-
-        # Preferred source: withholding distribution lines (most reliable in runtime).
-        try:
-            withholding_data = withholding._get_withholding_lines()
-        except Exception:
-            withholding_data = {}
-        if isinstance(withholding_data, dict):
-            detail_lines = withholding_data.get("lines", [])
-        elif isinstance(withholding_data, list):
-            detail_lines = withholding_data
-        else:
-            detail_lines = []
-        if any(line.get("move_type") in ("in_refund", "out_refund") for line in detail_lines):
-            return -amount
-
-        related_moves = self.env["account.move"]
-
-        if "reconciled_invoice_ids" in withholding._fields:
-            related_moves |= withholding.reconciled_invoice_ids
-        if "invoice_ids" in withholding.payment_id._fields:
-            related_moves |= withholding.payment_id.invoice_ids
-        if "l10n_ve_move_line_taxes_ids" in withholding._fields:
-            related_moves |= withholding.l10n_ve_move_line_taxes_ids.mapped("move_id")
-
-        related_moves = related_moves.filtered(
-            lambda move: move.move_type in ("in_invoice", "in_refund", "out_invoice", "out_refund")
-        )
-        if any(move.move_type in ("in_refund", "out_refund") for move in related_moves):
-            return -amount
-        return amount
-
     def _get_withholding_related_moves(self, withholding):
         """Return related invoices/credit notes linked to a withholding.
 
@@ -260,6 +227,151 @@ class AccountVatLedgerXlsx(models.AbstractModel):
     def _is_import_purchase_move(self, move):
         return move.l10n_ve_purchase_type == 'import'
 
+    def _get_purchase_stacked_vat_shares(self, move, rates_by_tax):
+        if not {15, 16}.issubset(rates_by_tax.values()):
+            return {}
+        base_lines, _tax_lines = move._get_rounded_base_and_tax_lines()
+        amounts = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+        for base_line in base_lines:
+            taxes = [
+                values for values in base_line['tax_details']['taxes_data']
+                if rates_by_tax.get(values['tax'].id) in (15, 16)
+            ]
+            stacked = {rates_by_tax[values['tax'].id] for values in taxes} == {15, 16}
+            for values in taxes:
+                totals = amounts[values['tax'].id, values['group'].id]
+                totals[0] += values['base_amount']
+                totals[1] += values['tax_amount']
+                if stacked:
+                    totals[2] += values['base_amount']
+                    totals[3] += values['tax_amount']
+
+        currency = move.company_currency_id
+        return {
+            key: (stacked_base / base if not currency.is_zero(base) else 0.0,
+                  stacked_tax / tax if not currency.is_zero(tax) else 0.0)
+            for key, (base, tax, stacked_base, stacked_tax) in amounts.items()
+            if not currency.is_zero(stacked_base) or not currency.is_zero(stacked_tax)
+        }
+
+    def _get_purchase_vat_parts(self, move, cache):
+        if move.id in cache:
+            return cache[move.id]
+        tax_lines = move.line_ids.filtered(lambda line: line.tax_line_id.amount_type == 'percent')
+        rates_by_tax = {
+            tax.id: round(abs(tax.amount), 2) for tax in tax_lines.tax_line_id
+        }
+        stacked_shares = self._get_purchase_stacked_vat_shares(move, rates_by_tax)
+        currency = move.company_currency_id
+        parts = {}
+        for line in tax_lines:
+            rate = rates_by_tax[line.tax_line_id.id]
+            if rate not in PURCHASE_VAT_RATES:
+                continue
+            base = abs(line.tax_base_amount)
+            tax = abs(line.balance)
+            base_share, tax_share = stacked_shares.get((line.tax_line_id.id, line.group_tax_id.id), (0.0, 0.0))
+            stacked_base = currency.round(base * base_share)
+            if rate == 16 and (base_share or tax_share):
+                stacked_tax = currency.round(tax * tax_share)
+                parts[line.id] = [
+                    (16, base - stacked_base, tax - stacked_tax, {16}),
+                    ('additional', stacked_base, stacked_tax, {31}),
+                ]
+            elif rate == 15 and (base_share or tax_share):
+                # The overlapping base is already reported with the 16% part.
+                labels = {31}
+                if not currency.is_zero(base - stacked_base) or not currency.is_zero(tax * (1 - tax_share)):
+                    labels.add(15)
+                parts[line.id] = [('additional', base - stacked_base, tax, labels)]
+            else:
+                parts[line.id] = [(PURCHASE_VAT_RATES[rate], base, tax, {int(rate)})]
+
+        cache[move.id] = parts
+        return parts
+
+    def _get_purchase_vat_breakdown(self, move, cache):
+        kind = self._get_vat_book_document_kind(move)
+        sign = -1 if kind == 'credit_note' else 1
+        amounts = {rate: [0.0, 0.0, set()] for rate in PURCHASE_VAT_BUCKETS}
+        for parts in self._get_purchase_vat_parts(move, cache).values():
+            for rate, base, tax, labels in parts:
+                amounts[rate][0] += sign * base
+                amounts[rate][1] += sign * tax
+                if base or tax:
+                    amounts[rate][2].update(labels)
+
+        result = {
+            'document_kind': kind,
+            'base_exempt': self._round_book_amount(
+                sign * abs(move.amount_untaxed_signed) - sum(base for base, _tax, _labels in amounts.values())
+            ),
+        }
+        for rate, (base, tax, labels) in amounts.items():
+            result['base_%s' % rate] = self._round_book_amount(base)
+            result['iva_%s' % rate] = self._round_book_amount(tax)
+            result['alic_%s' % rate] = ' / '.join('%s%%' % label for label in sorted(labels))
+        return result
+
+    def _get_purchase_withholding_amounts(self, withholding, cache):
+        currency = withholding.company_id.currency_id
+        amount = currency.round(abs(withholding.amount))
+        if not amount:
+            return {}
+
+        move_types = ('in_invoice', 'in_refund')
+        tax_lines = withholding.l10n_ve_move_line_taxes_ids
+        if not tax_lines:
+            moves = self.env['account.move'].search([
+                ('l10n_ve_withholding_ids', 'in', withholding.ids),
+                ('move_type', 'in', move_types),
+                ('state', '=', 'posted'),
+                ('company_id', '=', withholding.company_id.id),
+            ])
+            tax_lines = moves.line_ids.filtered(
+                lambda line: line.id in self._get_purchase_vat_parts(line.move_id, cache)
+            )
+
+        weights = defaultdict(float)
+        incomplete = False
+        for line in tax_lines.sorted('id'):
+            move = line.move_id
+            if currency.is_zero(line.balance):
+                continue
+            if (move.move_type not in move_types or move.state != 'posted'
+                    or move.company_id != withholding.company_id or not move.l10n_ve_purchase_type):
+                incomplete = True
+                break
+            parts = self._get_purchase_vat_parts(move, cache).get(line.id)
+            if not parts:
+                incomplete = True
+                break
+            kind = self._get_vat_book_document_kind(move)
+            scope = 'import' if self._is_import_purchase_move(move) else kind
+            sign = -1 if kind == 'credit_note' else 1
+            for rate, _base, tax, _labels in parts:
+                if tax:
+                    weights[scope, rate, sign] += abs(tax)
+
+        total_weight = sum(weights.values())
+        if incomplete or not total_weight:
+            raise UserError(_(
+                'No se pudo desglosar la retención IVA %(number)s (ID %(id)s). '
+                'Revise sus apuntes de IVA vinculados y el tipo de compra de los documentos.',
+                number=withholding.name or '/',
+                id=withholding.id,
+            ))
+
+        # Allocate the recorded amount without recalculating the vendor's withholding rate.
+        amounts = defaultdict(float)
+        allocated = weight_sum = 0.0
+        for (scope, rate, sign), weight in weights.items():
+            weight_sum += weight
+            cumulative = currency.round(amount * weight_sum / total_weight)
+            amounts[scope, rate] += sign * currency.round(cumulative - allocated)
+            allocated = cumulative
+        return amounts
+
     def _get_purchase_book_columns(self):
         return [
             ('operation', 'Nro Oper.'),
@@ -272,20 +384,20 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             ('partner', 'Nombre o Razón Social'),
             ('vat', 'RIF'),
             ('total', 'Total Compras Bs. Incluyendo IVA.'),
-            ('internal_exempt', 'Compras sin Derecho a Crédito I.V.A.'),
             ('import_exempt', 'Compras Exentas o Exoneradas (No Gravadas)'),
             ('import_base', 'Base Imponible'),
             ('import_rate', '% Alic.'),
             ('import_tax', 'Imp. I.V.A.'),
+            ('internal_exempt', 'Compras sin Derecho a Crédito I.V.A.'),
             ('base_16', 'Base Imponible'),
             ('alic_16', 'Alícuota 16%'),
             ('iva_16', 'Imp. I.V.A.'),
             ('base_8', 'Base Imponible'),
             ('alic_8', 'Alícuota 8%'),
             ('iva_8', 'Imp. I.V.A.'),
-            ('base_15', 'Base Imponible'),
-            ('alic_15', 'Alícuota 15%'),
-            ('iva_15', 'Imp. I.V.A.'),
+            ('base_additional', 'Base Imponible'),
+            ('alic_additional', PURCHASE_ADDITIONAL_LABEL),
+            ('iva_additional', 'Imp. I.V.A.'),
             ('withheld', 'I.V.A. Retenido por el comprador'),
         ]
 
@@ -313,13 +425,14 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             ))
 
         lines = []
+        vat_parts_cache = {}
         labels = {
             'invoice': 'Factura',
             'credit_note': 'Nota de Crédito',
             'debit_note': 'Nota de Débito',
         }
         for move in ledger.invoice_ids:
-            breakdown = self._get_move_vat_breakdown(move)
+            breakdown = self._get_purchase_vat_breakdown(move, vat_parts_cache)
             is_import = self._is_import_purchase_move(move)
             origin = move.debit_origin_id or move.reversed_entry_id
             partner = move.partner_id
@@ -344,7 +457,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 'withheld': 0.0,
             }
             rates = []
-            for rate in (16, 8, 15):
+            for rate in PURCHASE_VAT_BUCKETS:
                 base_key, tax_key, rate_key = (
                     'base_%s' % rate, 'iva_%s' % rate, 'alic_%s' % rate
                 )
@@ -354,8 +467,8 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 if is_import:
                     values['import_base'] += breakdown[base_key]
                     values['import_tax'] += breakdown[tax_key]
-                    if breakdown[base_key] or breakdown[tax_key]:
-                        rates.append('%s%%' % rate)
+                    if breakdown[rate_key]:
+                        rates.append(breakdown[rate_key])
             values['import_rate'] = rates[0] if len(rates) == 1 else ('Varias' if rates else '')
             lines.append({
                 'values': values, 'id': move.id, 'kind': 'invoice',
@@ -364,6 +477,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
 
         for retention in self._get_report_withholdings(ledger):
             partner = retention.partner_id
+            distribution = self._get_purchase_withholding_amounts(retention, vat_parts_cache)
             lines.append({
                 'values': {
                     'date': retention.date or retention.payment_id.date,
@@ -374,9 +488,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                         partner.l10n_latam_identification_type_id.l10n_ve_code or '',
                         partner.vat or '',
                     ),
-                    'withheld': self._get_purchase_withholding_signed_amount(retention),
+                    'withheld': self._round_book_amount(sum(distribution.values())),
                 },
-                'id': retention.id, 'kind': 'withholding',
+                'id': retention.id, 'kind': 'withholding', 'distribution': distribution,
             })
         return sorted(lines, key=lambda line: (
             line['values']['date'], line['kind'], line['id'],
@@ -406,7 +520,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         numeric_keys = {
             'total', 'internal_exempt', 'import_exempt', 'import_base',
             'import_tax', 'base_16', 'iva_16', 'base_8', 'iva_8',
-            'base_15', 'iva_15', 'withheld',
+            'base_additional', 'iva_additional', 'withheld',
         }
         for key, column in positions.items():
             width = 9 if key == 'operation' else 20
@@ -427,8 +541,8 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         sheet.merge_range('A4:D4', ledger.name, title)
         sheet.merge_range(3, positions['import_exempt'], 3,
                           positions['import_tax'], 'Importaciones', header)
-        sheet.merge_range(3, positions['base_16'], 3,
-                          positions['iva_15'], 'Compras Internas', header)
+        sheet.merge_range(3, positions['internal_exempt'], 3,
+                          positions['iva_additional'], 'Compras Internas', header)
         sheet.set_row(4, 65)
         for column, (key, label) in enumerate(columns):
             sheet.write(4, column, label, header)
@@ -449,21 +563,23 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             value = 'TOTAL' if key == 'partner' else totals.get(key, '')
             sheet.write(total_row, column, value, total_format)
         self._write_purchase_book_summary(
-            sheet, total_row + 5, positions, lines, totals,
+            sheet, total_row + 5, positions, lines,
             header, title, number, total_format,
         )
 
     def _write_purchase_book_summary(
-        self, sheet, row, positions, lines, totals, header, title, number, total_format
+        self, sheet, row, positions, lines, header, title, number, total_format
     ):
         label_column = positions['partner']
-        base_column = positions['import_exempt']
+        total_column = positions['import_base']
+        base_column = total_column + 1
         tax_column = base_column + 1
         withheld_column = base_column + 2
         third_party_column = base_column + 3
-        sheet.merge_range(row, label_column, row, base_column - 1,
+        sheet.merge_range(row, label_column, row, total_column - 1,
                           'RESUMEN GENERAL', header)
         for column, label in (
+            (total_column, 'Total Compras Incluyendo IVA'),
             (base_column, 'Base Imponible'),
             (tax_column, 'Crédito fiscal'),
             (withheld_column, 'IVA retenido por el comprador'),
@@ -471,28 +587,29 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         ):
             sheet.write(row, column, label, header)
 
-        # Separate document kinds here; detail totals already include NC/ND once.
-        amounts = {}
+        amounts = defaultdict(lambda: [0.0, 0.0, 0.0])
         for entry in lines:
-            if entry['kind'] != 'invoice':
+            if entry['kind'] == 'withholding':
+                for key, withheld in entry['distribution'].items():
+                    amounts[key][2] += withheld
                 continue
             scope = 'import' if entry['is_import'] else entry['breakdown']['document_kind']
             breakdown = entry['breakdown']
-            for rate in ('exempt', 16, 8, 15):
+            for rate in ('exempt', *PURCHASE_VAT_BUCKETS):
                 base_key = 'base_exempt' if rate == 'exempt' else 'base_%s' % rate
-                tax = 0.0 if rate == 'exempt' else breakdown['iva_%s' % rate]
-                key = (scope, rate)
-                base_total, tax_total = amounts.get(key, (0.0, 0.0))
-                amounts[key] = (base_total + breakdown[base_key], tax_total + tax)
+                bucket = amounts[scope, rate]
+                bucket[0] += breakdown[base_key]
+                if rate != 'exempt':
+                    bucket[1] += breakdown['iva_%s' % rate]
 
         summary = [
-            ('Total Compras Internas NO Gravadas', amounts.get(('invoice', 'exempt'), (0, 0))),
-            ('Total Notas de Crédito NO Gravadas', amounts.get(('credit_note', 'exempt'), (0, 0))),
-            ('Total Notas de Débito NO Gravadas', amounts.get(('debit_note', 'exempt'), (0, 0))),
-            ('Total Importaciones Exentas o Exoneradas', amounts.get(('import', 'exempt'), (0, 0))),
+            ('Total Compras Internas NO Gravadas', amounts['invoice', 'exempt']),
+            ('Total Notas de Crédito NO Gravadas', amounts['credit_note', 'exempt']),
+            ('Total Notas de Débito NO Gravadas', amounts['debit_note', 'exempt']),
+            ('Total Importaciones Exentas o Exoneradas', amounts['import', 'exempt']),
             ('Total Compras de Importación Gravadas', tuple(
-                sum(amounts.get(('import', rate), (0, 0))[index] for rate in (16, 8, 15))
-                for index in (0, 1)
+                sum(amounts['import', rate][index] for rate in PURCHASE_VAT_BUCKETS)
+                for index in (0, 1, 2)
             )),
         ]
         for kind, label in (
@@ -500,22 +617,22 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             ('credit_note', 'Total Notas de Crédito aplicadas en Compras'),
             ('debit_note', 'Total Notas de Débito aplicadas en Compras'),
         ):
-            for rate in (16, 8, 15):
-                summary.append(('%s %s%%' % (label, rate), amounts.get((kind, rate), (0, 0))))
+            for rate in PURCHASE_VAT_BUCKETS:
+                suffix = PURCHASE_ADDITIONAL_LABEL if rate == 'additional' else '%s%%' % rate
+                summary.append(('%s %s' % (label, suffix), amounts[kind, rate]))
 
-        base_total = sum(totals[key] for key in (
-            'internal_exempt', 'import_exempt', 'import_base', 'base_16', 'base_8', 'base_15',
-        ))
-        tax_total = sum(totals[key] for key in ('import_tax', 'iva_16', 'iva_8', 'iva_15'))
-        summary.append(('Total', (base_total, tax_total)))
-        for offset, (label, (base, tax)) in enumerate(summary, start=1):
+        summary.append(('Total', tuple(
+            sum(values[index] for _label, values in summary) for index in (0, 1, 2)
+        )))
+        for offset, (label, (base, tax, withheld)) in enumerate(summary, start=1):
             last_row = offset == len(summary)
             style = total_format if last_row else number
             sheet.merge_range(row + offset, label_column, row + offset,
-                              base_column - 1, label, total_format if last_row else title)
+                              total_column - 1, label, total_format if last_row else title)
+            sheet.write(row + offset, total_column, self._round_book_amount(base + tax), style)
             sheet.write(row + offset, base_column, self._round_book_amount(base), style)
             sheet.write(row + offset, tax_column, self._round_book_amount(tax), style)
-            sheet.write(row + offset, withheld_column, totals['withheld'] if last_row else 0, style)
+            sheet.write(row + offset, withheld_column, self._round_book_amount(withheld), style)
             sheet.write(row + offset, third_party_column, 0, style)
 
     def generate_xlsx_report(self, workbook, data, account_vat):
