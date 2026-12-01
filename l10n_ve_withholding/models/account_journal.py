@@ -28,6 +28,10 @@ class AccountJournal(models.Model):
     )
     l10n_ve_apply_iva = fields.Boolean('¿Utilizar diario para Aplicar Retención IVA?')
     l10n_ve_apply_islr = fields.Boolean('¿Utilizar diario para Aplicar Retención ISLR?')
+    is_withholding_journal = fields.Boolean(
+        string='¿Retenciones?',
+        help='Coloca los montos de los pagos en 0.00 automaticamente',
+    )
 
     @api.depends('l10n_ve_sequence_control_id')
     def _compute_l10n_ve_next_control_number(self):

@@ -14,6 +14,13 @@ _logger = logging.getLogger(__name__)
 class AccountPayment(models.Model):
     _inherit = "account.payment"
 
+    is_withholding_journal = fields.Boolean(related='journal_id.is_withholding_journal')
+    l10n_ve_customer_vat_invoice_id = fields.Many2one(
+        'account.move', string='Factura de retención IVA', check_company=True,
+        readonly=True, copy=False, index=True,
+    )
+    l10n_ve_customer_vat_rate = fields.Float(readonly=True, copy=False, digits=0)
+    l10n_ve_customer_vat_secondary_rate = fields.Float(readonly=True, copy=False, digits=0)
     l10n_ve_withholding_islr = fields.Boolean(
         '¿Aplicar Retención ISLR?',
         default=False
@@ -73,6 +80,60 @@ class AccountPayment(models.Model):
         currency_field="company_currency_id",
         string="Withholdings"
     )
+
+    def _l10n_ve_zero_withholding_payment_values(self):
+        values = {'amount': 0.0, 'force_amount_company_currency': 0.0}
+        if 'amount_exact' in self._fields:
+            values['amount_exact'] = 0.0
+        return values
+
+    def _l10n_ve_withholding_payments_to_zero(self):
+        return self.filtered(
+            lambda payment: payment.state == 'draft' and payment.is_withholding_journal
+            and (payment.amount or payment.force_amount_company_currency or getattr(payment, 'amount_exact', 0.0))
+        )
+
+    @api.onchange(
+        'currency_id', 'to_pay_move_line_ids', 'amount',
+        'force_amount_company_currency', 'l10n_ve_withholdings_amount',
+    )
+    def _onchange_withholding_journal_amount(self):
+        for payment in self._l10n_ve_withholding_payments_to_zero():
+            payment.update(self._l10n_ve_zero_withholding_payment_values())
+
+    # Odoo runs each onchange method once per pass; reapply zero after each recalculation.
+    @api.onchange('journal_id')
+    def _onchange_withholding_journal_selected(self):
+        self._onchange_withholding_journal_amount()
+
+    @api.onchange('date')
+    def _onchange_withholding_journal_date(self):
+        self._onchange_withholding_journal_amount()
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        payments = super().create(vals_list)
+        to_zero = payments._l10n_ve_withholding_payments_to_zero()
+        if to_zero:
+            to_zero.write(self._l10n_ve_zero_withholding_payment_values())
+        return payments
+
+    def write(self, vals):
+        if not {'journal_id', 'amount', 'amount_exact', 'force_amount_company_currency'} & vals.keys():
+            return super().write(vals)
+
+        journal = self.env['account.journal'].browse(vals['journal_id']) if 'journal_id' in vals else None
+        withholding_payments = self.filtered(
+            lambda payment: payment.state == 'draft'
+            and (payment.journal_id if journal is None else journal).is_withholding_journal
+        )
+        if not withholding_payments:
+            return super().write(vals)
+
+        zero_vals = dict(vals, **self._l10n_ve_zero_withholding_payment_values())
+        super(AccountPayment, withholding_payments).write(zero_vals)
+        other_payments = self - withholding_payments
+        return super(AccountPayment, other_payments).write(vals) if other_payments else True
 
     @api.constrains("currency_id", "company_id", "l10n_ve_withholding_line_ids")
     def _check_withholdings_and_currency(self):
@@ -322,7 +383,10 @@ class AccountPayment(models.Model):
     @api.onchange("l10n_ve_withholdings_amount")
     def _onchange_withholdings(self):
         # con esto evitamos el importe negativo en pagos a proveedores
-        for rec in self.filtered(lambda x: not x._is_latam_check_payment()):
+        for rec in self.filtered(
+            lambda x: not x.is_withholding_journal
+            and not x.l10n_ve_customer_vat_invoice_id and not x._is_latam_check_payment()
+        ):
             if rec.company_currency_id.is_zero(rec.l10n_ve_withholdings_amount):
                 continue
             has_foreign_debt = any(
@@ -636,7 +700,49 @@ class AccountPayment(models.Model):
                 if vals:
                     MoveLine.browse(aml.id).write(vals)
 
+    def _check_l10n_ve_customer_vat_payment(self):
+        for payment in self.filtered('l10n_ve_customer_vat_invoice_id'):
+            invoice = payment.l10n_ve_customer_vat_invoice_id
+            company_currency = payment.company_currency_id
+            invoice._lock_l10n_ve_customer_vat_invoice()
+            if (
+                invoice.state != 'posted' or invoice.move_type != 'out_invoice'
+                or invoice.company_id != payment.company_id
+                or invoice.commercial_partner_id != payment.partner_id.commercial_partner_id
+                or not payment.use_payment_pro or payment.is_internal_transfer
+                or payment.partner_type != 'customer' or payment.payment_type != 'inbound'
+                or payment.currency_id != company_currency
+                or (payment.journal_id.currency_id and payment.journal_id.currency_id != company_currency)
+                or not company_currency.is_zero(payment.amount)
+                or not company_currency.is_zero(getattr(payment, 'amount_exact', 0.0))
+                or not company_currency.is_zero(payment.write_off_amount)
+                or not company_currency.is_zero(payment.force_amount_company_currency)
+                or payment.to_pay_move_line_ids.move_id != invoice
+            ):
+                raise UserError(_(
+                    'Este pago debe contener únicamente la retención de IVA de su factura, '
+                    'en moneda de la compañía y sin importe bancario ni ajustes.'
+                ))
+            invoice._check_l10n_ve_customer_vat_duplicate(exclude_payment=payment)
+            withholdings = payment._get_l10n_ve_active_withholding_lines()
+            if len(withholdings) != 1 or not (
+                withholdings.tax_id._is_l10n_ve_customer_vat_withholding()
+                and withholdings.amount > 0.0 and withholdings.date
+                and withholdings.name and withholdings.name.strip() not in ('', '/')
+            ):
+                raise UserError(_('Complete el número y la fecha de una única retención de IVA en ventas.'))
+            rate = payment._get_l10n_ve_customer_vat_payment_rate()
+            allocated = withholdings.amount * rate
+            if rate <= 0.0 or invoice.currency_id.is_zero(allocated):
+                raise UserError(_('La retención no tiene un importe válido en la moneda de la factura.'))
+            if invoice.currency_id.compare_amounts(allocated, invoice.amount_residual) > 0:
+                raise UserError(_('La retención calculada supera el saldo pendiente de la factura.'))
+
     def action_post(self):
+        to_zero = self._l10n_ve_withholding_payments_to_zero()
+        if to_zero:
+            to_zero.write(self._l10n_ve_zero_withholding_payment_values())
+        self._check_l10n_ve_customer_vat_payment()
         for payment in self:
             if payment.to_pay_move_line_ids:
                 to_pay_moves = payment.to_pay_move_line_ids.mapped('move_id')
@@ -768,9 +874,44 @@ class AccountPayment(models.Model):
 
         return res
 
+    def _get_l10n_ve_customer_vat_payment_rate(self):
+        self.ensure_one()
+        return self.l10n_ve_customer_vat_rate or self.l10n_ve_customer_vat_invoice_id._get_l10n_ve_customer_vat_allocation_rate()
+
+    @api.depends('l10n_ve_customer_vat_rate')
+    def _compute_counterpart_exchange_rate(self):
+        super()._compute_counterpart_exchange_rate()
+        for payment in self.filtered('l10n_ve_customer_vat_invoice_id'):
+            invoice = payment.l10n_ve_customer_vat_invoice_id
+            if payment.counterpart_currency_id == invoice.currency_id:
+                rate = payment._get_l10n_ve_customer_vat_payment_rate()
+                payment.counterpart_exchange_rate = 1.0 / rate if rate > 0.0 else 0.0
+
+    def _prepare_move_line_default_vals(self, write_off_line_vals=None, force_balance=None):
+        values = super()._prepare_move_line_default_vals(
+            write_off_line_vals=write_off_line_vals, force_balance=force_balance,
+        )
+        invoice = self.l10n_ve_customer_vat_invoice_id
+        if invoice:
+            rate = self._get_l10n_ve_customer_vat_payment_rate()
+            # The Payment Pro adapters may set the currency by line position.
+            for line in values:
+                if line.get('account_id') == self.destination_account_id.id or line.get('l10n_ve_withholding_line_id'):
+                    balance = line.get('balance', line.get('debit', 0.0) - line.get('credit', 0.0))
+                    line.update(currency_id=invoice.currency_id.id, amount_currency=invoice.currency_id.round(balance * rate))
+        return values
+
     def _get_l10n_ve_customer_withholding_currency_data(self):
         """Customer retentions follow the explicitly selected allocation currency/rate."""
         self.ensure_one()
+        invoice = self.l10n_ve_customer_vat_invoice_id
+        if invoice:
+            if invoice.currency_id == self.company_currency_id:
+                return None
+            rate = self._get_l10n_ve_customer_vat_payment_rate()
+            if rate <= 0.0:
+                raise UserError(_('La factura no tiene una tasa de cambio válida.'))
+            return {'currency': invoice.currency_id, 'conversion_rate': 1.0 / rate}
         currency = self.counterpart_currency_id
         if (
             self.partner_type != 'customer'
@@ -788,17 +929,20 @@ class AccountPayment(models.Model):
             'conversion_rate': self.counterpart_exchange_rate,
         }
 
-    @api.model
-    def _get_foreign_currency_rate_override_dependencies(self):
-        return (
-            'partner_type', 'currency_id', 'company_id.use_payment_pro', 'counterpart_currency_id',
-            'counterpart_exchange_rate', 'l10n_ve_withholding_line_ids.amount',
-            'l10n_ve_withholding_line_ids.state',
-        )
-
     def _get_foreign_currency_rate_override(self, currency):
         """Optional bridge for the move's secondary-currency calculations."""
         self.ensure_one()
+        invoice = self.l10n_ve_customer_vat_invoice_id
+        if invoice and currency:
+            if currency == self.company_currency_id:
+                return 1.0
+            if currency == invoice.currency_id:
+                rate = self._get_l10n_ve_customer_vat_payment_rate()
+                return 1.0 / rate if rate > 0.0 else 0.0
+            if currency == getattr(invoice, 'company_foreign_currency_id', False):
+                if self.l10n_ve_customer_vat_rate:
+                    return self.l10n_ve_customer_vat_secondary_rate
+                return getattr(invoice, 'rate_invoice_journal', 0.0)
         data = self._get_l10n_ve_customer_withholding_currency_data()
         if not data or not currency:
             return 0.0
