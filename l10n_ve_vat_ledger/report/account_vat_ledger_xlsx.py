@@ -227,6 +227,31 @@ class AccountVatLedgerXlsx(models.AbstractModel):
     def _is_import_purchase_move(self, move):
         return move.l10n_ve_purchase_type == 'import'
 
+    def _get_purchase_book_invoices(self, ledger):
+        return ledger.invoice_ids.filtered(lambda move: any(
+            line.display_type == 'product' and line.tax_ids
+            for line in move.invoice_line_ids
+        ))
+
+    def _get_purchase_book_amounts(self, move, sign):
+        excluded_balance = exempt_balance = 0.0
+        for line in move.invoice_line_ids.filtered(lambda line: line.display_type == 'product'):
+            if not line.tax_ids:
+                excluded_balance += line.balance
+                continue
+            taxes = line.tax_ids.flatten_taxes_hierarchy()
+            if all(tax.amount == 0.0 for tax in taxes) and any(
+                tax.amount_type == 'percent' for tax in taxes
+            ):
+                exempt_balance += line.balance
+
+        # Use posted balances in company currency and keep the fiscal sign for notes.
+        balance_sign = -sign if move.move_type == 'in_refund' else sign
+        return {
+            'base_exempt': self._round_book_amount(balance_sign * exempt_balance),
+            'reported_total': self._round_book_amount(-move.amount_total_signed - excluded_balance),
+        }
+
     def _get_purchase_stacked_vat_shares(self, move, rates_by_tax):
         if not {15, 16}.issubset(rates_by_tax.values()):
             return {}
@@ -303,9 +328,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
 
         result = {
             'document_kind': kind,
-            'base_exempt': self._round_book_amount(
-                sign * abs(move.amount_untaxed_signed) - sum(base for base, _tax, _labels in amounts.values())
-            ),
+            **self._get_purchase_book_amounts(move, sign),
         }
         for rate, (base, tax, labels) in amounts.items():
             result['base_%s' % rate] = self._round_book_amount(base)
@@ -402,7 +425,8 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         ]
 
     def _get_purchase_book_lines(self, ledger):
-        unclassified = ledger.invoice_ids.filtered(
+        invoices = self._get_purchase_book_invoices(ledger)
+        unclassified = invoices.filtered(
             lambda move: not move.l10n_ve_purchase_type
         )
         if unclassified:
@@ -412,7 +436,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 ', '.join('%s (ID %s)' % (move.display_name, move.id)
                           for move in unclassified[:10]),
             ))
-        missing_forms = ledger.invoice_ids.filtered(
+        missing_forms = invoices.filtered(
             lambda move: self._is_import_purchase_move(move)
             and not (move.l10n_ve_importation_form_number or '').strip()
         )
@@ -431,7 +455,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             'credit_note': 'Nota de Crédito',
             'debit_note': 'Nota de Débito',
         }
-        for move in ledger.invoice_ids:
+        for move in invoices:
             breakdown = self._get_purchase_vat_breakdown(move, vat_parts_cache)
             is_import = self._is_import_purchase_move(move)
             origin = move.debit_origin_id or move.reversed_entry_id
@@ -448,7 +472,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                     partner.l10n_latam_identification_type_id.l10n_ve_code or '',
                     partner.vat or '',
                 ),
-                'total': -move.amount_total_signed,
+                'total': breakdown['reported_total'],
                 'internal_exempt': 0.0 if is_import else breakdown['base_exempt'],
                 'import_exempt': breakdown['base_exempt'] if is_import else 0.0,
                 'import_base': 0.0,
