@@ -98,6 +98,37 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             "alic_15": "15%" if base_15 else "",
         }
 
+    def _get_purchase_book_invoices(self, ledger):
+        return ledger.invoice_ids.filtered(lambda move: any(
+            line.display_type == 'product' and line.tax_ids
+            for line in move.invoice_line_ids
+        ))
+
+    def _get_purchase_book_amounts(self, move, sign):
+        excluded_balance = exempt_balance = 0.0
+        for line in move.invoice_line_ids.filtered(lambda line: line.display_type == 'product'):
+            if not line.tax_ids:
+                excluded_balance += line.balance
+                continue
+            taxes = line.tax_ids.flatten_taxes_hierarchy()
+            if all(tax.amount == 0.0 for tax in taxes) and any(
+                tax.amount_type == 'percent' for tax in taxes
+            ):
+                exempt_balance += line.balance
+
+        # Use posted balances in company currency and keep the fiscal sign for notes.
+        balance_sign = -sign if move.move_type == 'in_refund' else sign
+        return {
+            'base_exempt': self._round_book_amount(balance_sign * exempt_balance),
+            'untaxed_total': self._round_book_amount(sign * abs(move.amount_untaxed_signed + excluded_balance)),
+            'reported_total': self._round_book_amount(-move.amount_total_signed - excluded_balance),
+        }
+
+    def _get_purchase_vat_breakdown(self, move):
+        breakdown = self._get_move_vat_breakdown(move)
+        breakdown.update(self._get_purchase_book_amounts(move, breakdown['sign']))
+        return breakdown
+
     def get_amount_base_amount(self, line, tax=False):
         # Convertir usando la API de currency para evitar búsquedas N+1 en res.currency.rate
         base_imponible = 0
@@ -563,7 +594,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 invoices = [inv for inv in obj.invoice_ids if self._get_sale_invoice_ledger_date(inv)]
                 invoices = sorted(invoices, key=lambda x: self._get_sale_invoice_ledger_date(x))
             elif obj.type == 'purchase':
-                invoices = [inv for inv in obj.invoice_ids if inv.invoice_date]
+                invoices = [inv for inv in self._get_purchase_book_invoices(obj) if inv.invoice_date]
                 invoices = sorted(invoices, key=lambda x: x.invoice_date)
             
             date_reference = obj.date_from
@@ -704,12 +735,10 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                     # sheet.write(row, 10, invoice.partner_id.l10n_ve_responsibility_type_id.name or 'FALSE', line)
 
                     #Total Compras con IVA
-                    sheet.write(
-                        row, 11, (invoice.amount_total_signed * -1.00), line_number)
+                    tax_breakdown = self._get_purchase_vat_breakdown(invoice)
+                    sheet.write(row, 11, tax_breakdown['reported_total'], line_number)
 
                     ####IMPUESTOS##########
-                    
-                    tax_breakdown = self._get_move_vat_breakdown(invoice)
                     document_kind = tax_breakdown['document_kind']
                     base_exento = tax_breakdown['base_exempt']
                     base_imponible = tax_breakdown['base_16']
@@ -1480,7 +1509,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         for retention in retentions:
             retentions_by_date.setdefault(retention.date, []).append(retention)
         invoices = sorted(
-            [move for move in ledger.invoice_ids if move.invoice_date],
+            [move for move in self._get_purchase_book_invoices(ledger) if move.invoice_date],
             key=lambda move: move.invoice_date,
         )
         invoice_rows = []
@@ -1555,7 +1584,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         }
 
         for invoice in invoices:
-            breakdown = self._get_move_vat_breakdown(invoice)
+            breakdown = self._get_purchase_vat_breakdown(invoice)
             totals["igtf"] += invoice._get_igtf_amount_purchase() or 0.0
 
             if self._is_import_purchase_move(invoice):
@@ -1604,7 +1633,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             if not self._is_import_purchase_move(invoice):
                 continue
 
-            breakdown = self._get_move_vat_breakdown(invoice)
+            breakdown = self._get_purchase_vat_breakdown(invoice)
             import_base, import_tax, rate_label = self._get_import_purchase_amounts(
                 breakdown
             )
