@@ -509,6 +509,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
 
             row = 5
             total_base_exento = 0.00
+            total_import_exempt = 0.0
             total_base_exento_credito = 0.00
             total_base_exento_debito = 0.00
             total_base_imponible_16 = 0.00
@@ -741,6 +742,8 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                     ####IMPUESTOS##########
                     document_kind = tax_breakdown['document_kind']
                     base_exento = tax_breakdown['base_exempt']
+                    if show_import_columns and base_exento and self._is_import_purchase_move(invoice):
+                        total_import_exempt += base_exento
                     base_imponible = tax_breakdown['base_16']
                     iva_16 = tax_breakdown['iva_16']
                     alic_16 = tax_breakdown['alic_16']
@@ -1439,21 +1442,33 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 sheet.write((row+13), 15, 0, line_number)
                 sheet.write((row+13), 16, 0, line_number)
                 sheet.write((row +13), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+15), str(row+15)), 'Total:', title_style)
-                sheet.write((row+14), 13, round(c_total_base_exento + c_total_base_imponible_16 \
+                summary_total_row = row + 14
+                total_import_exempt = self._round_book_amount(total_import_exempt)
+                if total_import_exempt:
+                    sheet.merge_range(summary_total_row, 9, summary_total_row, 12,
+                                      'Total Importaciones Exentas', title_style)
+                    sheet.write(summary_total_row, 13, total_import_exempt, line_number)
+                    for column in range(14, 18):
+                        sheet.write(summary_total_row, column, 0, line_number)
+                    summary_total_row += 1
+
+                sheet.merge_range(summary_total_row, 9, summary_total_row, 12, 'Total:', title_style)
+                sheet.write(summary_total_row, 13, round(c_total_base_exento + c_total_base_imponible_16 \
                     + c_total_base_imponible_8+c_total_base_imponible_15+total_nota_credito_16+\
                         + total_nota_credito_8 + total_nota_credito_15 +total_nota_debito_16 + \
                             + total_nota_debito_8 + total_nota_debito_15 + total_base_exento_credito +\
                                 total_base_exento_debito ,2), line_number)
-                sheet.write((row+14), 14, (c_total_iva_16 + c_total_iva_8 + c_total_iva_15 + \
+                sheet.write(summary_total_row, 14, (c_total_iva_16 + c_total_iva_8 + c_total_iva_15 + \
                     total_nota_credito_iva_16 + total_nota_credito_iva_8 + total_nota_credito_iva_15 + \
                         total_nota_debito_iva_16 + total_nota_debito_iva_8 + total_nota_debito_iva_15), line_number)
-                sheet.write((row+14), 15, total_iva_16_retenido, line_number)
-                sheet.write((row+14), 16, total_iva_16_igtf, line_number)
-                sheet.write((row+14), 17, c_total_igtf, line_number)
+                sheet.write(summary_total_row, 15, total_iva_16_retenido, line_number)
+                sheet.write(summary_total_row, 16, total_iva_16_igtf, line_number)
+                sheet.write(summary_total_row, 17, c_total_igtf, line_number)
 
             if show_import_columns:
-                self._apply_purchase_import_segmentation(sheet, obj, line_number, date_line, line_total)
+                self._apply_purchase_import_segmentation(
+                    sheet, obj, line_number, date_line, line_total, summary_total_row,
+                )
 
     def _wrap_purchase_sheet(self, sheet):
         """Insertar la columna "Fecha de planilla de Importación" en el
@@ -1529,6 +1544,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         return invoice_rows, row
 
     def _get_import_purchase_amounts(self, breakdown):
+        taxable_base = (
+            breakdown["base_16"] + breakdown["base_8"] + breakdown["base_15"]
+        )
         tax_amount = (
             breakdown["iva_16"] + breakdown["iva_8"] + breakdown["iva_15"]
         )
@@ -1546,7 +1564,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             rate_label = "Varias"
         else:
             rate_label = ""
-        return breakdown["untaxed_total"], tax_amount, rate_label
+        return taxable_base, tax_amount, rate_label
 
     def _get_import_purchase_references(self, invoice):
         return (
@@ -1565,6 +1583,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             "internal_base_15": 0.0,
             "internal_iva_15": 0.0,
             "import_base": 0.0,
+            "import_exempt": 0.0,
             "import_tax": 0.0,
             "igtf": 0.0,
             "credit_base_16": 0.0,
@@ -1592,6 +1611,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                     breakdown
                 )
                 totals["import_base"] += import_base
+                totals["import_exempt"] += breakdown["base_exempt"]
                 totals["import_tax"] += import_tax
                 continue
 
@@ -1623,7 +1643,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         return totals
 
     def _apply_purchase_import_segmentation(
-        self, sheet, ledger, line_number, date_line, line_total
+        self, sheet, ledger, line_number, date_line, line_total, summary_total_row,
     ):
         invoice_rows, total_row = self._purchase_invoice_rows(ledger)
         invoices = [invoice for invoice, __ in invoice_rows]
@@ -1647,7 +1667,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             else:
                 sheet.write(row, 8, "", line_number)
             sheet.write(row, 9, import_file_number, line_number)
-            sheet.write(row, 13, 0, line_number)
+            sheet.write(row, 13, breakdown["base_exempt"], line_number)
             sheet.write(row, 14, import_base, line_number)
             sheet.write(row, 15, rate_label, line_number)
             sheet.write(row, 16, import_tax, line_number)
@@ -1661,7 +1681,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             sheet.write(row, 24, "", line_number)
             sheet.write(row, 25, 0, line_number)
 
-        sheet.write(total_row, 13, totals["internal_exempt"], line_total)
+        sheet.write(total_row, 13, totals["internal_exempt"] + totals["import_exempt"], line_total)
         sheet.write(total_row, 14, totals["import_base"], line_total)
         sheet.write(total_row, 15, "", line_total)
         sheet.write(total_row, 16, totals["import_tax"], line_total)
@@ -1686,9 +1706,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         sheet.write(summary_row + 7, 13, totals["internal_base_15"], line_number)
         sheet.write(summary_row + 7, 14, totals["internal_iva_15"], line_number)
 
-        self._write_purchase_note_summary(sheet, summary_row, totals, line_number)
+        self._write_purchase_note_summary(sheet, summary_row, totals, line_number, summary_total_row)
 
-    def _write_purchase_note_summary(self, sheet, summary_row, totals, line_number):
+    def _write_purchase_note_summary(self, sheet, summary_row, totals, line_number, summary_total_row):
         sheet.write(summary_row + 8, 13, totals["credit_base_16"], line_number)
         sheet.write(summary_row + 8, 14, totals["credit_iva_16"], line_number)
         sheet.write(summary_row + 9, 13, totals["credit_base_8"], line_number)
@@ -1708,6 +1728,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             + totals["internal_base_8"]
             + totals["internal_base_15"]
             + totals["import_base"]
+            + totals["import_exempt"]
             + totals["credit_base_16"]
             + totals["credit_base_8"]
             + totals["credit_base_15"]
@@ -1729,6 +1750,6 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             + totals["debit_iva_8"]
             + totals["debit_iva_15"]
         )
-        sheet.write(summary_row + 14, 13, round(total_base, 2), line_number)
-        sheet.write(summary_row + 14, 14, total_tax, line_number)
-        sheet.write(summary_row + 14, 17, totals["igtf"], line_number)
+        sheet.write(summary_total_row, 13, round(total_base, 2), line_number)
+        sheet.write(summary_total_row, 14, total_tax, line_number)
+        sheet.write(summary_total_row, 17, totals["igtf"], line_number)
