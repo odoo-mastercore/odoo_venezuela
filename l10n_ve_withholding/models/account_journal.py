@@ -12,6 +12,10 @@ from odoo import models, fields, api, _
 class AccountJournal(models.Model):
     _inherit = "account.journal"
 
+    is_withholding_journal = fields.Boolean(
+        string='¿Retenciones?',
+        help='Coloca los montos de los pagos en 0.00 automaticamente',
+    )
     l10n_ve_sequence_control_id = fields.Many2one(
         'ir.sequence',
         'Sequence control number',
