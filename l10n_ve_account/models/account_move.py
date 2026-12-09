@@ -7,7 +7,7 @@
 #
 ###############################################################################
 from odoo import api, fields, models, _
-from odoo.exceptions import ValidationError
+from odoo.exceptions import UserError, ValidationError
 import re
 
 
@@ -20,7 +20,67 @@ class AccountMove(models.Model):
         copy=False,
     )
 
+    l10n_ve_purchase_site_id = fields.Many2one(
+        'res.company',
+        string='Sede de compra',
+        copy=True,
+        tracking=True,
+        help='Sede a la que corresponde la compra cuando se contabiliza desde la matriz.',
+    )
+
+    @api.constrains('company_id', 'move_type', 'l10n_ve_purchase_site_id')
+    def _check_l10n_ve_purchase_site(self):
+        for move in self.filtered('l10n_ve_purchase_site_id'):
+            company = move.company_id
+            site = move.l10n_ve_purchase_site_id
+            if move.move_type in ('in_invoice', 'in_refund') and (
+                site != company and (company.parent_id or site.root_id != company)
+            ):
+                raise ValidationError(_('La sede de compra debe ser la compañía del documento o una sucursal de su matriz.'))
+
+    def _get_l10n_ve_purchase_site(self):
+        self.ensure_one()
+        return self.l10n_ve_purchase_site_id or self.company_id
+
+    def _prepare_l10n_ve_centralized_purchases(self, soft):
+        today = fields.Date.context_today(self)
+        for move in self:
+            if move.move_type not in ('in_invoice', 'in_refund') or move.state != 'draft' or move.posted_before:
+                continue
+            if soft and move.date and move.date > today:
+                continue
+            company = move.company_id
+            principal = company.root_id
+            if move.country_code != 'VE' or not principal.l10n_ve_centralized_administration:
+                continue
+
+            origin = move.reversed_entry_id or getattr(move, 'debit_origin_id', False)
+            if origin and origin.move_type in ('in_invoice', 'in_refund') and (
+                origin.state == 'posted' or origin.posted_before
+            ):
+                if origin.company_id != company:
+                    raise UserError(_('Contabilice la nota en la misma compañía del documento de origen.'))
+                if company != principal:
+                    # Keep adjustments to historical branch bills in their original company.
+                    continue
+                site = origin._get_l10n_ve_purchase_site()
+                if move.l10n_ve_purchase_site_id and move.l10n_ve_purchase_site_id != site:
+                    raise UserError(_('La sede de la nota debe coincidir con la del documento de origen.'))
+                if not move.l10n_ve_purchase_site_id:
+                    move.l10n_ve_purchase_site_id = site
+                continue
+
+            if company != principal:
+                raise UserError(_(
+                    'La administración de compras está centralizada. Registre la factura o nota en %(company)s '
+                    'con un diario de la matriz e indique la sede de compra.',
+                    company=principal.display_name,
+                ))
+            if not move.l10n_ve_purchase_site_id:
+                raise UserError(_('Indique la sede de compra antes de contabilizar el documento.'))
+
     def _post(self, soft=True):
+        self._prepare_l10n_ve_centralized_purchases(soft)
         posted_moves = super()._post(soft=soft)
         for rec in posted_moves:
             # Se valida que no exista fecha de factura y se la asignamos
