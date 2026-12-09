@@ -50,7 +50,7 @@ class AccountMove(models.Model):
             if soft and move.date and move.date > today:
                 continue
             company = move.company_id
-            principal = company.root_id
+            principal = company.root_id.sudo()
             if move.country_code != 'VE' or not principal.l10n_ve_centralized_administration:
                 continue
 

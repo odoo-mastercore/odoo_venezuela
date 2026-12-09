@@ -636,6 +636,82 @@ class AccountPayment(models.Model):
                 if vals:
                     MoveLine.browse(aml.id).write(vals)
 
+    def _l10n_ve_check_centralized_supplier_withholdings(self, withholdings):
+        self.ensure_one()
+        company = self.company_id
+        principal = company.root_id.sudo()
+        if not principal.l10n_ve_centralized_administration:
+            return
+        if not any(
+            line.amount and line.tax_id._l10n_ve_get_supplier_withholding_kind() in ('iva', 'islr')
+            for line in withholdings
+        ):
+            return
+
+        invoices = (self._get_l10n_ve_to_pay_moves() or self.invoice_ids).filtered(
+            lambda move: move.move_type in ('in_invoice', 'in_refund')
+        )
+        if any(invoice.company_id != company for invoice in invoices):
+            raise UserError(_('Contabilice la retención de compra en la misma compañía que su factura.'))
+        if company != principal and (not invoices or any(invoice.state != 'posted' for invoice in invoices)):
+            raise UserError(_(
+                'La administración de compras está centralizada. En la sucursal solo puede aplicar '
+                'retenciones a sus facturas ya contabilizadas.',
+            ))
+
+    def _l10n_ve_get_shared_purchase_vat_sequence(self, principal):
+        tax = principal.env.ref('account.%s_tax_retencion_iva' % principal.id, raise_if_not_found=False)
+        sequence = principal.env['ir.sequence']
+        if tax and tax.active and tax.company_id == principal and tax._l10n_ve_get_supplier_withholding_kind() == 'iva':
+            sequence = tax.l10n_ve_withholding_sequence_id
+        if not sequence:
+            taxes = principal.env['account.tax'].search([
+                ('company_id', '=', principal.id),
+                ('active', '=', True),
+                ('l10n_ve_withholding_payment_type', '=', 'supplier'),
+            ])
+            sequence = taxes.filtered(
+                lambda tax: tax._l10n_ve_get_supplier_withholding_kind() == 'iva'
+            ).l10n_ve_withholding_sequence_id
+        if len(sequence) != 1 or (sequence.company_id and sequence.company_id != principal):
+            raise UserError(_('Configure una única secuencia de retención de IVA Compras en el impuesto de la matriz.'))
+        if (
+            sequence.implementation != 'no_gap' or sequence.padding != 8 or sequence.number_increment != 1
+            or sequence.prefix != '%(year)s%(month)s' or sequence.suffix
+        ):
+            raise UserError(_('La secuencia compartida de IVA Compras debe ser sin saltos y tener el formato AAAAMMCCCCCCCC.'))
+        return sequence
+
+    def _l10n_ve_next_shared_purchase_vat_number(self, withholding, principal):
+        self.ensure_one()
+        self.check_access('write')
+        # Validate the shared fiscal identity without broadening accounting access.
+        def tax_identity(company):
+            return (
+                company.partner_id.l10n_latam_identification_type_id.l10n_ve_code,
+                ''.join(char for char in (company.vat or '') if char.isdigit()),
+            )
+        rif = tax_identity(self.company_id.sudo())
+        if not rif[1] or rif != tax_identity(principal):
+            raise UserError(_('La matriz y la sucursal deben tener el mismo RIF para compartir la secuencia de IVA Compras.'))
+
+        sequence = self._l10n_ve_get_shared_purchase_vat_sequence(principal)
+        date = withholding.date or self.date
+        number = sequence.with_context(ir_sequence_date=date).next_by_id(sequence_date=date)
+        # Include canceled vouchers detached from a payment when checking the historical sequence.
+        previous = principal.env['l10n_ve.payment.withholding'].search([
+            ('name', '=', number),
+            '|',
+            ('payment_id.company_id', 'child_of', principal.id),
+            '&', ('payment_id', '=', False), ('tax_id.company_id', 'child_of', principal.id),
+        ])
+        if any(line.tax_id._l10n_ve_get_supplier_withholding_kind() == 'iva' for line in previous):
+            raise UserError(_(
+                'El comprobante de IVA Compras %(number)s ya existe. Revise el próximo número de la secuencia de la matriz.',
+                number=number,
+            ))
+        return number
+
     def action_post(self):
         for payment in self:
             if payment.to_pay_move_line_ids:
@@ -645,8 +721,24 @@ class AccountPayment(models.Model):
                     payment.write({
                         'payment_type': 'inbound',
                     })
+            withholdings = (
+                payment._get_l10n_ve_active_withholding_lines()
+                if payment.partner_type == 'supplier' else self.env['l10n_ve.payment.withholding']
+            )
+            if withholdings:
+                payment._l10n_ve_check_centralized_supplier_withholdings(withholdings)
             commands = []
-            for line in payment._get_l10n_ve_active_withholding_lines() if payment.partner_type == 'supplier' else []:
+            for line in withholdings:
+                if line.amount and line.tax_id._l10n_ve_get_supplier_withholding_kind() == 'iva':
+                    principal = payment.company_id.root_id.sudo().with_context(active_test=False)
+                    if principal.child_ids:
+                        if line._has_control_number():
+                            if line.state != 'posted' and not line.payment_date:
+                                raise UserError(_('Deje el número de la retención de IVA vacío para usar la secuencia de la matriz.'))
+                        else:
+                            number = payment._l10n_ve_next_shared_purchase_vat_number(line, principal)
+                            commands.append(Command.update(line.id, {'name': number}))
+                        continue
                 if not line.name or line.name == "/":
                     if line.tax_id.l10n_ve_withholding_sequence_id:
                         commands.append(
