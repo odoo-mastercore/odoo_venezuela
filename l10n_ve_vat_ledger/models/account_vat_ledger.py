@@ -148,13 +148,11 @@ class AccountVatLedger(models.Model):
     @api.depends('company_id', 'company_id.parent_id', 'company_id.child_ids', 'sale_book_scope', 'type')
     def _compute_sale_book_companies(self):
         for ledger in self:
+            company = ledger.company_id
             ledger.sale_book_can_consolidate = bool(
-                ledger.company_id.with_context(active_test=False).child_ids
-                and not ledger.company_id.parent_id
+                not company.parent_id and company.sudo().with_context(active_test=False).child_ids
             )
-            ledger.sale_book_company_ids = (
-                ledger._get_sale_book_companies() if ledger.type == 'sale' else ledger.company_id
-            )
+            ledger.sale_book_company_ids = ledger._get_sale_book_companies()
 
     def _get_sale_book_context(self):
         companies = self._get_sale_book_companies()
@@ -175,7 +173,7 @@ class AccountVatLedger(models.Model):
             return super().web_read(specification)
 
         self.check_access('read')
-        consolidated = self.filtered(lambda book: book.type == 'sale' and book.sale_book_scope == 'consolidated')
+        consolidated = self.filtered(lambda book: book.sale_book_scope == 'consolidated')
         if not consolidated:
             return super().web_read(specification)
 
@@ -199,7 +197,8 @@ class AccountVatLedger(models.Model):
             self.check_access('read')
         current_type = self.type if self else self.env.context.get('default_type')
         current_scope = self.sale_book_scope if self else self.env.context.get('default_sale_book_scope')
-        if values.get('type', current_type) != 'sale' or 'consolidated' not in (
+        book_type = values.get('type', current_type)
+        if book_type not in ('sale', 'purchase') or 'consolidated' not in (
             current_scope, values.get('sale_book_scope', current_scope),
         ):
             return super().onchange(values, field_names, fields_spec)
@@ -210,7 +209,7 @@ class AccountVatLedger(models.Model):
         if not company or company.parent_id:
             return super().onchange(values, field_names, fields_spec)
 
-        book = self.new({'company_id': company_id, 'type': 'sale', 'sale_book_scope': 'consolidated'})
+        book = self.new({'company_id': company_id, 'type': book_type, 'sale_book_scope': 'consolidated'})
         context = book._get_sale_book_context()
         # The field spec may still contain the company scope from before the onchange.
         spec = self._get_sale_book_fields_spec(fields_spec, context['allowed_company_ids'])
@@ -248,57 +247,55 @@ class AccountVatLedger(models.Model):
         """Optional integrations return fiscal rows and the covered invoice IDs."""
         return [], set(), []
 
+    def _get_purchase_book_source_data(self):
+        self.ensure_one()
+        scoped = self.with_context(self._get_sale_book_context())
+        if scoped.sale_book_scope == 'consolidated':
+            if scoped.id:
+                scoped.invalidate_recordset(['journal_ids'])
+            journals = scoped.with_context(active_test=False).journal_ids
+        else:
+            journals = scoped.journal_ids
+        companies = scoped.env.context['allowed_company_ids']
+        invoices = scoped.env['account.move'].search([
+            ('company_id', 'in', companies),
+            ('journal_id', 'in', journals.ids),
+            ('move_type', 'in', ('in_invoice', 'in_refund')),
+            ('state', '=', 'posted'),
+            ('date', '>=', scoped.date_from),
+            ('date', '<=', scoped.date_to),
+        ], order='invoice_date, id')
+        period = expression.OR([
+            [('date', '>=', scoped.date_from), ('date', '<=', scoped.date_to)],
+            [('date', '=', False), ('payment_id.date', '>=', scoped.date_from),
+             ('payment_id.date', '<=', scoped.date_to)],
+        ])
+        vat_tax = expression.OR([
+            [('tax_id.l10n_ve_withholding_ingoing_type', '=', 'iva')],
+            [('tax_id.l10n_ve_withholding_ingoing_type', '=', False),
+             ('tax_id.l10n_ve_tax_type', '=', 'partner_tax')],
+        ])
+        withholdings = scoped.env['l10n_ve.payment.withholding'].search(expression.AND([
+            [('company_id', 'in', companies),
+             ('payment_id.state', 'in', ('in_process', 'paid')),
+             ('payment_id.move_id.state', '=', 'posted'),
+             ('state', '!=', 'cancel'),
+             ('tax_id.l10n_ve_withholding_payment_type', '=', 'supplier')],
+            period,
+            vat_tax,
+        ]), order='date, id')
+        return invoices, withholdings
+
     @api.depends('journal_ids', 'date_from', 'date_to', 'company_id', 'type', 'sale_book_scope')
     def _compute_invoices(self):
-        for rec in self:
-            if rec.type == 'sale':
-                if rec.company_id and rec.date_from and rec.date_to:
-                    rec.invoice_ids, rec.withholding_ids = rec._get_sale_book_source_data()
-                else:
-                    rec.invoice_ids = False
-                    rec.withholding_ids = False
-                continue
-            company_ids = [rec.company_id.id]
-            if rec.company_id.child_ids:
-                company_ids += rec.company_id.child_ids.ids
-            invoices_domain = [
-                ('state', 'not in', ['draft']),
-                ('journal_id', 'in', rec.journal_ids.ids),
-                ('company_id', 'in', company_ids),
-            ]
-            withholdings_domain = [
-                ('payment_id.state', 'in', ['in_process', 'paid']),
-                ('company_id', 'in', company_ids),
-                ('state', '!=', 'cancel'),
-            ]
-            if rec.type == 'purchase':
-                invoices_domain += [
-                    ('move_type', 'in', ['in_invoice', 'in_refund']),
-                    ('date', '>=', rec.date_from),
-                    ('date', '<=', rec.date_to),
-                    ('state', '!=', 'cancel'),
-                ]
-                # Se filtra por las caracteristicas del impuesto, igual que la
-                # rama de ventas de arriba, y no por un xmlid concreto.
-                # account.<id_compania>_tax_retencion_iva lo creaba la plantilla
-                # contable de 15 al instanciarla; en 18 ese registro puede no
-                # existir, y env.ref sin raise_if_not_found=False dentro de un
-                # compute no devuelve un vacio: revienta la carga entera del
-                # registro.
-                withholdings_domain += [
-                    ('tax_id.l10n_ve_withholding_payment_type', '=', 'supplier'),
-                    ('tax_id.l10n_ve_withholding_ingoing_type', '=', 'iva'),
-                    ('date', '>=', rec.date_from),
-                    ('date', '<=', rec.date_to),
-                ]
-            rec.invoice_ids = rec.env['account.move'].search(
-                invoices_domain,
-                order='invoice_date desc, l10n_ve_control_number desc'
-            )
-            rec.withholding_ids = rec.env['l10n_ve.payment.withholding'].search(
-                withholdings_domain,
-                order='name desc'
-            )
+        for ledger in self:
+            if not (ledger.company_id and ledger.date_from and ledger.date_to and ledger.type):
+                ledger.invoice_ids = False
+                ledger.withholding_ids = False
+            elif ledger.type == 'sale':
+                ledger.invoice_ids, ledger.withholding_ids = ledger._get_sale_book_source_data()
+            else:
+                ledger.invoice_ids, ledger.withholding_ids = ledger._get_purchase_book_source_data()
             
     @api.depends('type', 'reference')
     def _compute_name(self):
@@ -323,31 +320,15 @@ class AccountVatLedger(models.Model):
     @api.onchange('company_id', 'type', 'sale_book_scope')
     def change_company(self):
         self.ensure_one()
-        if self.type == 'sale':
-            if not self.sale_book_can_consolidate:
-                self.sale_book_scope = 'own'
-            scoped = self.with_context(self._get_sale_book_context())
-            self.journal_ids = [Command.set(scoped.env['account.journal'].with_context(
-                active_test=False,
-            ).search([
-                ('type', '=', 'sale'), ('company_id', 'in', self._get_sale_book_companies().ids),
-            ]).ids)]
-            return
-        domain = []
-        if self.type == 'sale':
-            domain.append(('type', '=', 'sale'))
-        elif self.type == 'purchase':
-            domain.append(('type', '=', 'purchase'))
-        if self.company_id.child_ids:
-            domain.extend([
-                '|',
-                ('company_id', 'in', self.company_id.child_ids.ids),
-                ('company_id', '=', self.company_id.id)
-            ])
-        else:
-            domain.append(('company_id', '=', self.company_id.id))
-        journals = self.env['account.journal'].search(domain)
-        self.journal_ids = [(6, 0, journals.ids)]
+        if not self.sale_book_can_consolidate:
+            self.sale_book_scope = 'own'
+        context = self._get_sale_book_context()
+        journals = self.env['account.journal'].with_context(
+            context, active_test=self.type == 'purchase' and self.sale_book_scope != 'consolidated',
+        ).search([
+            ('type', '=', self.type), ('company_id', 'in', context['allowed_company_ids']),
+        ])
+        self.journal_ids = [Command.set(journals.ids)]
 
     def action_present(self):
         for ledger in self.filtered(lambda item: item.type == 'sale'):
@@ -356,12 +337,16 @@ class AccountVatLedger(models.Model):
             if ledger.sale_book_format != 'documents' and not ledger._has_sale_book_fiscal_source():
                 raise UserError(_('El formato fiscal requiere una integracion de reportes Z instalada.'))
             ledger._get_sale_book_companies()
+        for ledger in self.filtered(lambda item: item.type == 'purchase' and item.sale_book_scope == 'consolidated'):
+            ledger._get_sale_book_companies()
         self.write({'state': 'presented'})
 
     def write(self, values):
-        if {'sale_book_format', 'sale_book_scope'} & values.keys():
-            if any(ledger.type == 'sale' and ledger.state != 'draft' for ledger in self):
-                raise UserError(_('Restablezca el libro a borrador antes de cambiar su formato o alcance.'))
+        if {'sale_book_format', 'sale_book_scope'} & values.keys() and any(
+            ledger.state != 'draft' and ('sale_book_scope' in values or ledger.type == 'sale')
+            for ledger in self
+        ):
+            raise UserError(_('Restablezca el libro a borrador antes de cambiar su formato o alcance.'))
         return super().write(values)
 
     def action_cancel(self):

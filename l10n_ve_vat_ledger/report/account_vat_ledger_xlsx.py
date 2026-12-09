@@ -3,7 +3,7 @@
 # directory
 ##############################################################################
 from collections import defaultdict
-from re import search
+from re import search, sub
 from datetime import datetime, timedelta
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
@@ -218,17 +218,11 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             return -amount
         return amount
 
-    def _get_report_withholdings(self, ledger):
-        """Exclude canceled withholdings, including stale stored relations."""
-        return ledger.withholding_ids.filtered(
-            lambda withholding: withholding.state != 'cancel'
-        )
-
     def _is_import_purchase_move(self, move):
         return move.l10n_ve_purchase_type == 'import'
 
-    def _get_purchase_book_invoices(self, ledger):
-        return ledger.invoice_ids.filtered(lambda move: any(
+    def _get_purchase_book_invoices(self, invoices):
+        return invoices.filtered(lambda move: any(
             line.display_type == 'product' and line.tax_ids
             for line in move.invoice_line_ids
         ))
@@ -336,33 +330,38 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             result['alic_%s' % rate] = ' / '.join('%s%%' % label for label in sorted(labels))
         return result
 
-    def _get_purchase_withholding_amounts(self, withholding, cache):
+    def _get_purchase_withholding_amounts(self, withholding, cache, sites=None):
         currency = withholding.company_id.currency_id
         amount = currency.round(abs(withholding.amount))
         if not amount:
             return {}
 
         move_types = ('in_invoice', 'in_refund')
+        companies = withholding.company_id if sites is None else sites
         tax_lines = withholding.l10n_ve_move_line_taxes_ids
         if not tax_lines:
             moves = self.env['account.move'].search([
                 ('l10n_ve_withholding_ids', 'in', withholding.ids),
                 ('move_type', 'in', move_types),
                 ('state', '=', 'posted'),
-                ('company_id', '=', withholding.company_id.id),
+                ('company_id', 'in', companies.ids),
             ])
             tax_lines = moves.line_ids.filtered(
                 lambda line: line.id in self._get_purchase_vat_parts(line.move_id, cache)
             )
 
-        weights = defaultdict(float)
+        weights = defaultdict(lambda: defaultdict(float))
         incomplete = False
         for line in tax_lines.sorted('id'):
             move = line.move_id
             if currency.is_zero(line.balance):
                 continue
             if (move.move_type not in move_types or move.state != 'posted'
-                    or move.company_id != withholding.company_id or not move.l10n_ve_purchase_type):
+                    or move.company_id not in companies or not move.l10n_ve_purchase_type):
+                incomplete = True
+                break
+            site = move._get_l10n_ve_purchase_site() if sites is not None else withholding.company_id
+            if site not in companies:
                 incomplete = True
                 break
             parts = self._get_purchase_vat_parts(move, cache).get(line.id)
@@ -374,9 +373,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             sign = -1 if kind == 'credit_note' else 1
             for rate, _base, tax, _labels in parts:
                 if tax:
-                    weights[scope, rate, sign] += abs(tax)
+                    weights[scope, rate, sign][site.id] += abs(tax)
 
-        total_weight = sum(weights.values())
+        total_weight = sum(sum(site_weights.values()) for site_weights in weights.values())
         if incomplete or not total_weight:
             raise UserError(_(
                 'No se pudo desglosar la retención IVA %(number)s (ID %(id)s). '
@@ -385,15 +384,16 @@ class AccountVatLedgerXlsx(models.AbstractModel):
                 id=withholding.id,
             ))
 
-        # Allocate the recorded amount without recalculating the vendor's withholding rate.
-        amounts = defaultdict(float)
+        # Keep each fiscal bucket's total while assigning its rounded shares to sites.
+        amounts = defaultdict(lambda: defaultdict(float))
         allocated = weight_sum = 0.0
-        for (scope, rate, sign), weight in weights.items():
-            weight_sum += weight
-            cumulative = currency.round(amount * weight_sum / total_weight)
-            amounts[scope, rate] += sign * currency.round(cumulative - allocated)
-            allocated = cumulative
-        return amounts
+        for (scope, rate, sign), site_weights in weights.items():
+            for site_id, weight in site_weights.items():
+                weight_sum += weight
+                cumulative = currency.round(amount * weight_sum / total_weight)
+                amounts[site_id][scope, rate] += sign * currency.round(cumulative - allocated)
+                allocated = cumulative
+        return amounts if sites is not None else amounts[withholding.company_id.id]
 
     def _get_purchase_book_columns(self):
         return [
@@ -424,8 +424,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             ('withheld', 'I.V.A. Retenido por el comprador'),
         ]
 
-    def _get_purchase_book_lines(self, ledger):
-        invoices = self._get_purchase_book_invoices(ledger)
+    def _get_purchase_book_lines(self, ledger, sites=None):
+        invoices, withholdings = ledger._get_purchase_book_source_data()
+        invoices = self._get_purchase_book_invoices(invoices)
         unclassified = invoices.filtered(
             lambda move: not move.l10n_ve_purchase_type
         )
@@ -456,6 +457,12 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             'debit_note': 'Nota de Débito',
         }
         for move in invoices:
+            site = move._get_l10n_ve_purchase_site() if sites is not None else move.company_id
+            if sites is not None and site not in sites:
+                raise UserError(_(
+                    'La sede de compra de %(invoice)s (ID %(id)s) no pertenece a este consolidado.',
+                    invoice=move.display_name, id=move.id,
+                ))
             breakdown = self._get_purchase_vat_breakdown(move, vat_parts_cache)
             is_import = self._is_import_purchase_move(move)
             origin = move.debit_origin_id or move.reversed_entry_id
@@ -496,35 +503,72 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             values['import_rate'] = rates[0] if len(rates) == 1 else ('Varias' if rates else '')
             lines.append({
                 'values': values, 'id': move.id, 'kind': 'invoice',
-                'is_import': is_import, 'breakdown': breakdown,
+                'is_import': is_import, 'breakdown': breakdown, 'site_id': site.id,
             })
 
-        for retention in self._get_report_withholdings(ledger):
+        for retention in withholdings:
             partner = retention.partner_id
-            distribution = self._get_purchase_withholding_amounts(retention, vat_parts_cache)
-            lines.append({
-                'values': {
-                    'date': retention.date or retention.payment_id.date,
-                    'document_type': 'Retención',
-                    'voucher': retention.name or '',
-                    'partner': partner.name or '',
-                    'vat': '%s-%s' % (
-                        partner.l10n_latam_identification_type_id.l10n_ve_code or '',
-                        partner.vat or '',
-                    ),
-                    'withheld': self._round_book_amount(sum(distribution.values())),
-                },
-                'id': retention.id, 'kind': 'withholding', 'distribution': distribution,
-            })
+            amounts = self._get_purchase_withholding_amounts(retention, vat_parts_cache, sites=sites)
+            if sites is None:
+                amounts = {retention.company_id.id: amounts}
+            for site_id, distribution in amounts.items():
+                lines.append({
+                    'values': {
+                        'date': retention.date or retention.payment_id.date,
+                        'document_type': 'Retención',
+                        'voucher': retention.name or '',
+                        'partner': partner.name or '',
+                        'vat': '%s-%s' % (
+                            partner.l10n_latam_identification_type_id.l10n_ve_code or '',
+                            partner.vat or '',
+                        ),
+                        'withheld': self._round_book_amount(sum(distribution.values())),
+                    },
+                    'id': retention.id, 'kind': 'withholding', 'distribution': distribution,
+                    'site_id': site_id,
+                })
         return sorted(lines, key=lambda line: (
-            line['values']['date'], line['kind'], line['id'],
+            line['values']['date'], line['kind'], line['id'], line['site_id'],
         ))
 
     def _generate_purchase_xlsx_report(self, workbook, ledger):
+        ledger = ledger.with_context(ledger._get_sale_book_context())
+        report = self.with_context(ledger.env.context)
+        if ledger.sale_book_scope != 'consolidated':
+            lines = report._get_purchase_book_lines(ledger)
+            return report._write_purchase_book_sheet(workbook, ledger, ledger.company_id, lines, ledger.name[:31])
+
+        sites = ledger.env.companies
+        site_names = {site.id: site.name for site in sites}
+        site_names[ledger.company_id.id] = _('Principal')
+        lines = report._get_purchase_book_lines(ledger, sites=sites)
+        lines_by_site = defaultdict(list)
+        for line in lines:
+            line['values']['branch'] = site_names[line['site_id']]
+            lines_by_site[line['site_id']].append(line)
+
+        report._write_purchase_book_sheet(
+            workbook, ledger, ledger.company_id, lines, _('Consolidado'), consolidated=True,
+        )
+        for site in sites:
+            report._write_purchase_book_sheet(
+                workbook, ledger, site, lines_by_site[site.id], site_names[site.id],
+            )
+
+    def _write_purchase_book_sheet(self, workbook, ledger, company, lines, sheet_name, consolidated=False):
         columns = self._get_purchase_book_columns()
+        if consolidated:
+            columns.insert(2, ('branch', _('Principal / sucursal')))
         positions = {key: index for index, (key, label) in enumerate(columns)}
-        lines = self._get_purchase_book_lines(ledger)
-        sheet = workbook.add_worksheet(ledger.name[:31])
+        base_name = sub(r"[\[\]:*?/\\]", " ", sheet_name)[:31].strip(" '") or _('Compras')
+        used_names = {sheet.get_name().casefold() for sheet in workbook.worksheets()}
+        candidate = base_name
+        ordinal = 2
+        while candidate.casefold() in used_names:
+            suffix = ' (%s)' % ordinal
+            candidate = base_name[:31 - len(suffix)] + suffix
+            ordinal += 1
+        sheet = workbook.add_worksheet(candidate)
         header = workbook.add_format({
             'bold': True, 'border': 1, 'align': 'center', 'valign': 'vcenter',
             'fg_color': '#a64d79', 'font_color': 'white', 'text_wrap': True,
@@ -548,12 +592,11 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         }
         for key, column in positions.items():
             width = 9 if key == 'operation' else 20
-            if key == 'partner':
+            if key in ('partner', 'branch'):
                 width = 38
             elif key in numeric_keys:
                 width = 24
             sheet.set_column(column, column, width)
-        company = ledger.company_id
         sheet.merge_range('A1:D1', company.name, title)
         sheet.merge_range('A2:D2', '%s-%s' % (
             company.l10n_latam_identification_type_id.l10n_ve_code or '',
@@ -574,9 +617,8 @@ class AccountVatLedgerXlsx(models.AbstractModel):
         totals = dict.fromkeys(numeric_keys, 0.0)
         for row, entry in enumerate(lines, start=5):
             values = entry['values']
-            values['operation'] = row - 4
             for column, (key, label) in enumerate(columns):
-                value = values.get(key, '')
+                value = row - 4 if key == 'operation' else values.get(key, '')
                 style = date if key == 'date' else (number if key in numeric_keys else text)
                 sheet.write(row, column, value, style)
                 if key in numeric_keys and isinstance(value, (int, float)):
@@ -584,7 +626,9 @@ class AccountVatLedgerXlsx(models.AbstractModel):
 
         total_row = 5 + len(lines)
         for column, (key, label) in enumerate(columns):
-            value = 'TOTAL' if key == 'partner' else totals.get(key, '')
+            value = 'TOTAL' if key == 'partner' else (
+                self._round_book_amount(totals[key]) if key in totals else ''
+            )
             sheet.write(total_row, column, value, total_format)
         self._write_purchase_book_summary(
             sheet, total_row + 5, positions, lines,
