@@ -411,7 +411,7 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             ('import_base', 'Base Imponible'),
             ('import_rate', '% Alic.'),
             ('import_tax', 'Imp. I.V.A.'),
-            ('internal_exempt', 'Compras sin Derecho a Crédito I.V.A.'),
+            ('internal_exempt', 'Compras internas exentas, exoneradas o no sujetas a IVA'),
             ('base_16', 'Base Imponible'),
             ('alic_16', 'Alícuota 16%'),
             ('iva_16', 'Imp. I.V.A.'),
