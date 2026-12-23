@@ -12,6 +12,16 @@ from odoo import models, fields, _
 class ResCompany(models.Model):
     _inherit = 'res.company'
 
+    l10n_ve_centralized_administration = fields.Boolean(
+        string='Administración centralizada',
+        copy=False,
+        help=(
+            'Al activar esta opción, la matriz administra la contabilización de las '
+            'compras y sus retenciones de IVA e ISLR. Si está desactivada, cada sede '
+            'mantiene sus propios movimientos contables.'
+        ),
+    )
+
     country_id = fields.Many2one(
         'res.country',
         string='País',
