@@ -60,6 +60,15 @@ class AccountTax(models.Model):
         string='Tipo de Retención'
     )
 
+    def _l10n_ve_get_supplier_withholding_kind(self):
+        self.ensure_one()
+        if self.l10n_ve_withholding_payment_type != 'supplier':
+            return False
+        return self.l10n_ve_withholding_ingoing_type or {
+            'partner_tax': 'iva',
+            'tabla_islr': 'islr',
+        }.get(self.l10n_ve_tax_type)
+
     def _is_l10n_ve_customer_vat_withholding(self):
         return (
             self.l10n_ve_withholding_payment_type == 'customer'
