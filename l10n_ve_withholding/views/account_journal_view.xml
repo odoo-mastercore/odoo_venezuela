@@ -5,6 +5,9 @@
         <field name="model">account.journal</field>
         <field name="inherit_id" ref="account.view_account_journal_form"/>
         <field name="arch" type="xml">
+            <field name="code" position="after">
+                <field name="is_withholding_journal"/>
+            </field>
             <xpath expr="//field[@name='refund_sequence']" position="before">
                 <label for="l10n_ve_sequence_control_id" invisible="type != 'sale'" />
                 <div invisible="type != 'sale'">
