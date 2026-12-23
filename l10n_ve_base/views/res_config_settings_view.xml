@@ -7,8 +7,15 @@
         <field name="inherit_id" ref="account.res_config_settings_view_form"/>
         <field name="arch" type="xml">
             <xpath expr="//app[@name='account']/block" position="after">
-                <div id="venezuela_localization_section" invisible="1">
+                <div id="venezuela_localization_section" invisible="not l10n_ve_show_centralized_administration">
+                    <field name="l10n_ve_show_centralized_administration" invisible="1"/>
                     <block title="Venezuela Localization" id="venezuela_localization" invisible="country_code != 'VE'">
+                        <setting id="l10n_ve_centralized_administration"
+                                 company_dependent="1"
+                                 invisible="not l10n_ve_show_centralized_administration"
+                                 help="Activada: la matriz contabiliza las facturas de proveedor y sus retenciones de IVA e ISLR. Desactivada: cada sede contabiliza sus propios movimientos.">
+                            <field name="l10n_ve_centralized_administration"/>
+                        </setting>
                     </block>
                 </div>
             </xpath>
