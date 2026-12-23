@@ -18,3 +18,4 @@ from . import res_country_state
 from . import res_country_state_municipality
 from . import res_country_state_municipality_parish
 from . import res_country
+from . import res_config_settings

@@ -9,13 +9,8 @@
                 <attribute name="invisible">0</attribute>
             </div>
             <xpath expr="//block[@id='venezuela_localization']" position="inside">
-                <setting
-                    id="l10n_ve_vat_ledger_import_columns"
-                    string="Libro IVA de compras"
-                    help="Agrega columnas de importacion y segmenta las facturas de los proveedores configurados como compras de importacion."
-                    company_dependent="1"
-                >
-                    <field name="l10n_ve_vat_ledger_show_import_columns"/>
+                <setting id="l10n_ve_sale_vat_book_format" string="Libro IVA de ventas" company_dependent="1">
+                    <field name="l10n_ve_sale_vat_book_format"/>
                 </setting>
             </xpath>
         </field>

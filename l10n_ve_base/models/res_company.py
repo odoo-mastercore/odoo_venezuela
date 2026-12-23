@@ -51,3 +51,13 @@ class ResCompany(models.Model):
         index=True, help='Defined by SENIAT to identify the type of '
         'responsibilities that a person or a legal entity could have and that '
         'impacts in the type of operations and requirements they need.')
+
+    l10n_ve_centralized_administration = fields.Boolean(
+        string='Administración centralizada',
+        copy=False,
+        help=(
+            'Al activar esta opción, la matriz administra la contabilización de las '
+            'compras y sus retenciones de IVA e ISLR. Si está desactivada, cada sede '
+            'mantiene sus propios movimientos contables.'
+        ),
+    )
