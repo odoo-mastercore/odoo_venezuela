@@ -21,7 +21,7 @@ facturas y notas de crédito.
     'website': 'https://sinapsys.global',
     'license': 'OPL-1',
     'depends': [
-        'account_accountant',
+        'account',
         'l10n_ve_vat_ledger'
     ],
     'data': [
