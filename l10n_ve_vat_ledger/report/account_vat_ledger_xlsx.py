@@ -2,14 +2,20 @@
 # For copyright and license notices, see __manifest__.py file in module root
 # directory
 ##############################################################################
-from re import search
+from collections import defaultdict
+from re import search, sub
 from datetime import datetime, timedelta
 from odoo import models, fields, api, _
+from odoo.exceptions import UserError
 import json
 # import time
 import logging
 
 _logger = logging.getLogger(__name__)
+
+PURCHASE_VAT_BUCKETS = (16, 8, 'additional')
+PURCHASE_VAT_RATES = {16: 16, 8: 8, 15: 'additional', 31: 'additional'}
+PURCHASE_ADDITIONAL_LABEL = 'Alícuota Adicional (15% / 31%)'
 
 class AccountVatLedgerXlsx(models.AbstractModel):
     _name = 'report.l10n_ve_vat_ledger.account_vat_ledger_xlsx'
@@ -98,37 +104,6 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             "alic_15": "15%" if base_15 else "",
         }
 
-    def _get_purchase_book_invoices(self, ledger):
-        return ledger.invoice_ids.filtered(lambda move: any(
-            line.display_type == 'product' and line.tax_ids
-            for line in move.invoice_line_ids
-        ))
-
-    def _get_purchase_book_amounts(self, move, sign):
-        excluded_balance = exempt_balance = 0.0
-        for line in move.invoice_line_ids.filtered(lambda line: line.display_type == 'product'):
-            if not line.tax_ids:
-                excluded_balance += line.balance
-                continue
-            taxes = line.tax_ids.flatten_taxes_hierarchy()
-            if all(tax.amount == 0.0 for tax in taxes) and any(
-                tax.amount_type == 'percent' for tax in taxes
-            ):
-                exempt_balance += line.balance
-
-        # Use posted balances in company currency and keep the fiscal sign for notes.
-        balance_sign = -sign if move.move_type == 'in_refund' else sign
-        return {
-            'base_exempt': self._round_book_amount(balance_sign * exempt_balance),
-            'untaxed_total': self._round_book_amount(sign * abs(move.amount_untaxed_signed + excluded_balance)),
-            'reported_total': self._round_book_amount(-move.amount_total_signed - excluded_balance),
-        }
-
-    def _get_purchase_vat_breakdown(self, move):
-        breakdown = self._get_move_vat_breakdown(move)
-        breakdown.update(self._get_purchase_book_amounts(move, breakdown['sign']))
-        return breakdown
-
     def get_amount_base_amount(self, line, tax=False):
         # Convertir usando la API de currency para evitar búsquedas N+1 en res.currency.rate
         base_imponible = 0
@@ -155,44 +130,6 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             'tax_amount': tax_amount,
             'total': total,
         }
-
-    def _get_purchase_withholding_signed_amount(self, withholding):
-        """Return withholding amount with sign for purchase VAT ledger.
-
-        Business rule: if withholding is associated to a credit note,
-        amount must be negative.
-        """
-        amount = abs(withholding.amount or 0.0)
-
-        # Preferred source: withholding distribution lines (most reliable in runtime).
-        try:
-            withholding_data = withholding._get_withholding_lines()
-        except Exception:
-            withholding_data = {}
-        if isinstance(withholding_data, dict):
-            detail_lines = withholding_data.get("lines", [])
-        elif isinstance(withholding_data, list):
-            detail_lines = withholding_data
-        else:
-            detail_lines = []
-        if any(line.get("move_type") in ("in_refund", "out_refund") for line in detail_lines):
-            return -amount
-
-        related_moves = self.env["account.move"]
-
-        if "reconciled_invoice_ids" in withholding._fields:
-            related_moves |= withholding.reconciled_invoice_ids
-        if "invoice_ids" in withholding.payment_id._fields:
-            related_moves |= withholding.payment_id.invoice_ids
-        if "l10n_ve_move_line_taxes_ids" in withholding._fields:
-            related_moves |= withholding.l10n_ve_move_line_taxes_ids.mapped("move_id")
-
-        related_moves = related_moves.filtered(
-            lambda move: move.move_type in ("in_invoice", "in_refund", "out_invoice", "out_refund")
-        )
-        if any(move.move_type in ("in_refund", "out_refund") for move in related_moves):
-            return -amount
-        return amount
 
     def _get_withholding_related_moves(self, withholding):
         """Return related invoices/credit notes linked to a withholding.
@@ -281,1475 +218,494 @@ class AccountVatLedgerXlsx(models.AbstractModel):
             return -amount
         return amount
 
-    def _get_report_withholdings(self, ledger):
-        """Exclude canceled withholdings, including stale stored relations."""
-        return ledger.withholding_ids.filtered(
-            lambda withholding: withholding.state != 'cancel'
-        )
-
-    def generate_xlsx_report(self, workbook, data, account_vat):
-        for obj in account_vat:
-            report_name = obj.name
-            sheet = workbook.add_worksheet(report_name[:31])
-            show_import_columns = (
-                obj.type == 'purchase'
-                and obj.company_id.l10n_ve_vat_ledger_show_import_columns
-            )
-            if show_import_columns:
-                self._wrap_purchase_sheet(sheet)
-            title = workbook.add_format({'bold': True})
-            bold = workbook.add_format({'bold': True, 'border':1})
-
-
-            # Resumen IVA
-            # sheet2 = workbook.add_worksheet('Resumen consolidado de IVA')
-
-            # style nuevo
-            cell_format = workbook.add_format({
-                'bold': 1,
-                'border': 1,
-                'align': 'center',
-                'valign': 'vcenter',
-                'fg_color': '#a64d79',
-                'font_color': 'white',
-                'text_wrap': 1})
-
-            cell_format_1 = workbook.add_format({
-                'bold': 1,
-                'border': 1,
-                'align': 'center',
-                'fg_color': '#a64d79',
-                'font_color': 'white'})
-
-            cell_format_2 = workbook.add_format({
-                'bold': 1,
-                'border': 1,
-                'align': 'left',
-                'fg_color': '#a64d79',
-                'font_color': 'white'})
-
-            title = workbook.add_format({
-                'bold': 1,
-                'border': 1,
-                'align': 'center',
-                'valign': 'vcenter'})
-
-            title_style = workbook.add_format({
-                'bold': 1,
-                'border': 1,
-                'align': 'left'})
-
-            line = workbook.add_format({
-                'border': 1,
-                'align': 'center'})
-
-            line_number = workbook.add_format({
-                'border': 1,
-                'num_format': '#,##0.00',
-                'align': 'center'})
-            
-            line_total = workbook.add_format({
-                'border': 1,
-                'fg_color': '#f0f0f0',
-                'num_format': '#,##0.00',
-                'bold': 1,
-                'align': 'center'})
-
-            date_line = workbook.add_format(
-                {'border': 1, 'num_format': 'dd-mm-yyyy',
-                 'align': 'center'})
-            
-            date_time_line = workbook.add_format(
-                {'border': 1, 'num_format': 'dd-mm-yyyy hh:mm',
-                 'align': 'center'})
-
-            sheet.set_column(0, 0, 9)
-            sheet.set_column(1, 4, 20)
-            sheet.set_column(5, 10, 13)
-            sheet.set_column(11, 14, 24)
-
-            # Establece el ancho de la columna A en 30
-            sheet.set_column(5, 5, 30)
-            sheet.set_column(5, 6, 30)
-            sheet.set_column(5, 7, 30)
-            sheet.set_column(5, 8, 30)
-            sheet.set_column(5, 9, 30)
-            sheet.set_column(5, 11, 30)
-            sheet.set_column(5, 12, 30)
-            sheet.set_column(5, 13, 30)
-            sheet.set_column(5, 14, 30)
-            sheet.set_column(5, 15, 30)
-            sheet.set_column(5, 16, 30)
-            sheet.set_column(5, 17, 30)
-            sheet.set_column(5, 18, 30)
-            sheet.set_column(5, 19, 30)
-            sheet.set_column(5, 20, 30)
-            sheet.set_column(5, 21, 30)
-            sheet.set_column(5, 22, 30)
-            sheet.set_column(5, 23, 30)
-            sheet.set_column(5, 24, 30)
-            sheet.set_column(5, 25, 30)
-            sheet.set_column(5, 26, 30)
-            sheet.set_column(5, 27, 30)
-            sheet.set_column(5, 28, 30)
-            sheet.set_column(5, 29, 30)
-            sheet.set_column(5, 30, 30)
-            sheet.set_column(5, 31, 31)
-            sheet.set_column(5, 32, 32)
-            sheet.set_column(5, 33, 33)
-            sheet.set_column(5, 34, 34)
-            sheet.set_column(5, 35, 35)
-# _____________________________________________________________________________________
-# _____________________________________________________________________________________
-            if obj.type == 'purchase':
-
-                sheet.merge_range('A1:D1', obj.company_id.name,title_style)
-                sheet.merge_range('A2:D2', _('%s-%s', obj.company_id.l10n_latam_identification_type_id.l10n_ve_code, obj.company_id.vat), title_style)
-                address = obj.company_id.street + ', ' + obj.company_id.city + ', ' + obj.company_id.state_id.name
-                sheet.merge_range('A3:G3', _('%s',address), title_style)
-                sheet.merge_range('A4:D4', obj.name, title_style)
-
-                # alto de las celdas
-                sheet.set_row(4, 30)
-
-                sheet.write(4, 0, 'Nro Oper.', cell_format)
-                sheet.write(4, 1, 'Fecha de la Factura o Documento', cell_format)
-                sheet.write(4, 2, 'Tipo de Documento', cell_format)
-                sheet.write(4, 3, 'Número de Documento', cell_format)
-                sheet.write(4, 4, 'Número de Control', cell_format)
-                sheet.write(4, 5, 'Número de Comprobante', cell_format)
-                sheet.write(4, 6, 'Número Factura Afectada', cell_format)
-                sheet.write(4, 7, 'Nª planilla de Importaciòn', cell_format)
-                sheet.write(4, 8, 'Nª de Expediente de Importaciòn', cell_format)
-                sheet.write(4, 9, 'Nombre o Razón Social', cell_format)
-                sheet.write(4, 10, 'RIF', cell_format)
-                sheet.write(4, 11, 'Total Compras  Bs. Incluyendo IVA.', cell_format)
-                sheet.write(4, 12, 'Compras sin Derecho a Crédito I.V.A.', cell_format)
-
-                # celda adicional compras por cuenta de terceros
-                sheet.merge_range('N4:P4','Importaciones', cell_format)
-                sheet.write(4, 13, 'Base Imponible', cell_format)
-                sheet.write(4, 14, '% Alic.', cell_format)
-                sheet.write(4, 15, 'Imp. I.V.A.', cell_format)
-
-                # # IVA RETENIDO
-                sheet.merge_range('Q4:Z4', 'Compras Internas', cell_format)
-                sheet.write(4, 16, 'Base Imponible', cell_format)
-                sheet.write(4, 17, 'Alicuota 16%', cell_format)
-                sheet.write(4, 18, 'Imp. I.V.A.', cell_format)
-                sheet.write(4, 19, 'B. Imponible', cell_format)
-                sheet.write(4, 20, 'Alicuota 8%', cell_format)
-                sheet.write(4, 21, 'Imp. I.V.A.', cell_format)
-                sheet.write(4, 22, 'B. Imponible', cell_format)
-                sheet.write(4, 23, 'Alicuota 15%', cell_format)
-                sheet.write(4, 24, 'Imp. I.V.A.', cell_format)
-
-                sheet.write(4, 25, 'I.V.A. Retenido por el comprador', cell_format)
-                sheet.write(4, 26, 'I.G.T.F Pagado  ', cell_format)
-
-            elif obj.type == 'sale':
-
-                sheet.merge_range('A1:D1', obj.company_id.name, title_style)
-                # sheet.merge_range('E2:S2', 'LIBRO DE VENTAS (FECHA DESDE:' + ' ' + str(obj.date_from) + ' ' + 'HASTA:' + ' ' + str(obj.date_from) + ')', title)
-                sheet.merge_range('A2:D2', _('%s-%s', obj.company_id.l10n_latam_identification_type_id.l10n_ve_code, obj.company_id.vat), title_style)
-                address = obj.company_id.street + ', ' + obj.company_id.city + ', ' + obj.company_id.state_id.name
-                sheet.merge_range('A3:G3', _('%s', address), title_style)
-                sheet.merge_range('A4:D4', obj.name,title_style)
-
-                # alto de las celdas
-                sheet.set_row(4, 30)
-
-                sheet.write(4, 0, 'Nro Oper.', cell_format)
-                sheet.write(4, 1, 'Fecha de la Factura', cell_format)
-                sheet.write(4, 2, 'Tipo de Documento', cell_format)
-                sheet.write(4, 3, 'Factura o Número de Documento', cell_format)
-                sheet.write(4, 4, 'Número de Control', cell_format)
-                sheet.write(4, 5, 'Número Factura Afectada', cell_format)
-                sheet.write(4, 6, 'N° comprobante', cell_format)
-                sheet.write(4, 7, 'Nombre o Razón Social', cell_format)
-                sheet.write(4, 8, 'RIF', cell_format)
-                sheet.write(4, 9, 'Total Ventas  Bs. Incluyendo IVA.', cell_format)
-
-                # celda adicional Ventas por cuenta de terceros
-                sheet.merge_range('K4:N4', 'Ventas por cuenta de terceros', cell_format)
-                sheet.write(4, 10, 'Ventas Internas No Gravadas', cell_format)
-                sheet.write(4, 11, 'Base Imponible', cell_format)
-                sheet.write(4, 12, '% Alicuota.', cell_format)
-                sheet.write(4, 13, 'Impuesto I.V.A', cell_format)
-
-                # celda adicional Contribuyente
-                sheet.merge_range('O4:X4', 'Contribuyente', cell_format)
-                sheet.write(4, 14, 'Ventas Internas No Gravadas', cell_format)
-                sheet.write(4, 15, 'Base Imponible', cell_format)
-                sheet.write(4, 16, '% Alicuota General', cell_format)
-                sheet.write(4, 17, 'Impuesto I.V.A', cell_format)
-                sheet.write(4, 18, 'Base Imponible', cell_format)
-                sheet.write(4, 19, '% Alicuota Reducida', cell_format)
-                sheet.write(4, 20, 'Impuesto I.V.A', cell_format)
-                sheet.write(4, 21, 'Base Imponible', cell_format)
-                sheet.write(4, 22, '% Alicuota Adicional', cell_format)
-                sheet.write(4, 23, 'Impuesto I.V.A', cell_format)
-
-                # celda adicional No Contribuyente
-                sheet.merge_range('Y4:AH4', 'No Contribuyente', cell_format)
-                sheet.write(4, 24, 'Ventas Internas No Gravadas', cell_format)
-                sheet.write(4, 25, 'Base Imponible', cell_format)
-                sheet.write(4, 26, '% Alicuota.', cell_format)
-                sheet.write(4, 27, 'Impuesto I.V.A', cell_format)
-                sheet.write(4, 28, 'Base Imponible', cell_format)
-                sheet.write(4, 29, '% Alicuota Reducida', cell_format)
-                sheet.write(4, 30, 'Impuesto I.V.A', cell_format)
-                sheet.write(4, 31, 'Base Imponible', cell_format)
-                sheet.write(4, 32, '% Alicuota Adicional', cell_format)
-                sheet.write(4, 33, 'Impuesto I.V.A', cell_format)
-
-                # celda adicional Retención IVA
-                sheet.write(4, 34, 'I.V.A Retenido', cell_format)
-                sheet.write(4, 35, 'I.G.T.F Percibido', cell_format)
-
-            row = 5
-            total_base_exento = 0.00
-            total_import_exempt = 0.0
-            total_base_exento_credito = 0.00
-            total_base_exento_debito = 0.00
-            total_base_imponible_16 = 0.00
-            total_iva_16 = 0.00
-            total_iva_16_retenido = 0.00
-            total_iva_16_igtf = 0.00
-
-            total_base_imponible_8 = 0.00
-            total_iva_8 = 0.00
-            total_iva_8_igtf = 0.00
-
-            total_base_imponible_15 = 0.00
-            total_iva_15 = 0.00
-            total_iva_15_igtf = 0.00
-            alic = ''
-
-            total_base_imponible_15 = 0.00
-            total_iva_15 = 0.00
-
-            total_nota_credito_16 = 0.00
-            total_nota_credito_iva_16 = 0.00
-            total_nota_credito_8 = 0.00
-            total_nota_credito_iva_8 = 0.00
-            total_nota_credito_15 = 0.00
-            total_nota_credito_iva_15 = 0.00
-            total_nota_debito_16 = 0.00
-            total_nota_debito_iva_16 = 0.00
-            total_nota_debito_8 = 0.00
-            total_nota_debito_iva_8 = 0.00
-            total_nota_debito_15 = 0.00
-            total_nota_debito_iva_15 = 0.00
-
-            """ 
-                Totales columnas ventas
-             """
-
-            total_base_exento_contribuyente = 0.00
-            total_base_imponible_contribuyente_16 = 0.00
-            total_iva_contribuyente_16 = 0.00
-            total_base_imponible_contribuyente_8 = 0.00
-            total_iva_contribuyente_8 = 0.00
-            total_base_imponible_contribuyente_15 = 0.00
-            total_iva_contribuyente_15 = 0.00
-
-            total_base_exento_no_contribuyente = 0.00
-            total_base_imponible_no_contribuyente_16 = 0.00
-            total_iva_no_contribuyente_16 = 0.00
-            total_base_imponible_no_contribuyente_8 = 0.00
-            total_iva_no_contribuyente_8 = 0.00
-            total_base_imponible_no_contribuyente_15 = 0.00
-            total_iva_no_contribuyente_15 = 0.00
-            total_igtf = 0.00
-
-            """ 
-                Totales columnas compras
-             """
-
-            c_total_base_exento = 0.00
-            c_total_base_imponible_16 = 0.00
-            c_total_iva_16 = 0.00
-            c_total_base_imponible_8 = 0.00
-            c_total_iva_8 = 0.00
-            c_total_base_imponible_15 = 0.00
-            c_total_iva_15 = 0.00
-            c_total_igtf = 0.00
-          
-            i = 0
-            
-            """ 
-                Retenciones
-             """
-            tax_withholding_id = []
-            retens = self._get_report_withholdings(obj)
-            # Índice por fecha de retenciones (si no hay retenciones quedará vacío)
-            retenciones_by_date = {}
-            retenciones = []
-            if retens:
-                # Indexar retenciones por fecha para acceso O(1)
-                for r in retens:
-                    retenciones_by_date.setdefault(r.date, []).append(r)
-                retenciones = list(retens)
-            if obj.type == 'sale':
-                invoices = [inv for inv in obj.invoice_ids if self._get_sale_invoice_ledger_date(inv)]
-                invoices = sorted(invoices, key=lambda x: self._get_sale_invoice_ledger_date(x))
-            elif obj.type == 'purchase':
-                invoices = [inv for inv in self._get_purchase_book_invoices(obj) if inv.invoice_date]
-                invoices = sorted(invoices, key=lambda x: x.invoice_date)
-            
-            date_reference = obj.date_from
-            
-            for idx, invoice in enumerate(invoices):
-                if obj.type == 'purchase':
-                    if date_reference <= invoice.invoice_date:
-                        while date_reference < invoice.invoice_date:
-                            coincident_date = retenciones_by_date.get(date_reference, [])
-                            if coincident_date:
-                                for reten in list(coincident_date):
-                                    amount_reten = self._get_purchase_withholding_signed_amount(reten)
-                                    total_iva_16_retenido += amount_reten
-                                    i += 1
-                                    # codigo 
-                                    sheet.write(row, 0, i, line)
-                                    # fehca
-                                    sheet.write(row, 1, reten.date, date_line)
-                                    # tipo de documento
-                                    sheet.write(row, 2, 'Retención', line)
-                                    sheet.write(row, 3, '', line)
-                                    sheet.write(row, 4, '', line)
-                                    # Numero de comprobante
-                                    sheet.write(row, 5, reten.name, line)
-                                    # Documento afectado
-                                    sheet.write(row, 6, self._get_withholding_docs_text(reten, "ref"), line)
-                                    sheet.write(row, 7, '', line)
-                                    sheet.write(row, 8, '', line)
-                                    # Nombre
-                                    sheet.write(row, 9, reten.partner_id.name, line)
-                                    # RIF
-                                    sheet.write(row, 10, '%s-%s' % (reten.partner_id.l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                                        reten.partner_id.vat or 'FALSE'), line)
-                                    #Total
-                                    sheet.write(row, 11, '', line_number)
-                                    # Compras Exento
-                                    sheet.write(row, 12, '', line_number)
-
-                                    #IMPORTACIONES
-                                    # Base Imponible
-                                    sheet.write(row, 13, '', line_number)
-                                    # % Alic
-                                    sheet.write(row, 14, '', line_number)
-                                    #Imp. IVA
-                                    sheet.write(row, 15, '', line_number)
-
-                                    #Compras internas
-                                    # Base Imponible
-                                    sheet.write(row, 16, '', line_number)
-                                    # % Alic
-                                    sheet.write(row, 17, '', line_number)
-                                    #Imp. IVA
-                                    sheet.write(row, 18, '', line_number)
-
-                                    #IVA 8%
-                                    # Base Imponible
-                                    sheet.write(row, 19, '', line_number)
-                                    # % Alic
-                                    sheet.write(row, 20, '', line_number)
-                                    #Imp. IVA
-                                    sheet.write(row, 21, '', line_number)
-
-                                    #IVA 15%
-                                    # Base Imponible
-                                    sheet.write(row, 22, '', line_number)
-                                    # % Alic
-                                    sheet.write(row, 23, '', line_number)
-                                    #Imp. IVA
-                                    sheet.write(row, 24, '', line_number)
-
-                                    #Retenciones
-                                    sheet.write(row, 25, amount_reten, line_number)
-                                    ###### IGTF
-                                    sheet.write(row, 26, '', line_number)
-                                    # eliminar de la lista y del índice
-                                    try:
-                                        retenciones.remove(reten)
-                                    except ValueError:
-                                        pass
-                                    try:
-                                        retenciones_by_date[date_reference].remove(reten)
-                                        if not retenciones_by_date[date_reference]:
-                                            del retenciones_by_date[date_reference]
-                                    except Exception:
-                                        pass
-                                    row +=1
-                            # Avanzar la fecha siempre, haya o no retenciones
-                            date_reference += timedelta(days=1)
-
-                    i += 1
-                    # contador de la factura
-                    sheet.write(row, 0, i, line)
-                    # codigo fecha
-                    sheet.write(row, 1, invoice.invoice_date or 'FALSE', date_line)
-                    # tipo de documento
-                    if invoice.move_type == 'out_invoice':
-                        sheet.write(row, 2, 'Factura', line)
-                    elif invoice.move_type == 'out_refund' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Credito', line)
-                    elif invoice.move_type == 'out_refund' and invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Debito', line)
-                    elif invoice.move_type == 'in_invoice' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Factura', line)
-                    elif invoice.move_type == 'in_refund' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Credito', line)
-                    elif invoice.move_type == 'in_invoice' and invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Debito', line)
-                    # Número de Documento
-                    sheet.write(row, 3, invoice.ref or '', line)
-                    # Número de Control
-                    sheet.write(row, 4, invoice.l10n_ve_control_number or '', line)
-
-                    # Retencion
-                    # Numero de comprobante
-                    sheet.write(row, 5, '', line)
-
-                    # Número Factura Afectada si es de debito o credito
-                    if invoice.move_type == 'in_refund' or invoice.move_type == 'out_refund':
-                        inv_info = invoice.reversed_entry_id
-                        sheet.write(row, 6, inv_info.ref if inv_info else '', line)
-                    elif invoice.debit_origin_id:
-                        sheet.write(row, 6, invoice.debit_origin_id.ref or '', line)
-                    else:
-                        sheet.write(row, 6, '', line)
-
-                    # Planilla de importacion
-                    sheet.write(row, 7, '', line)
-                    # Nro Expediente de importacion
-                    sheet.write(row, 8, '', line)
-                    # nombre del partner
-                    sheet.write(row, 9, invoice.partner_id.name or 'FALSE', line)
-
-                    # Rif del cliente
-                    sheet.write(row, 10, '%s-%s' % (invoice.partner_id. \
-                        l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                        invoice.partner_id.vat or 'FALSE'), line)
-                    # Tipo de Proveedor Compras
-                    # sheet.write(row, 10, invoice.partner_id.l10n_ve_responsibility_type_id.name or 'FALSE', line)
-
-                    #Total Compras con IVA
-                    tax_breakdown = self._get_purchase_vat_breakdown(invoice)
-                    sheet.write(row, 11, tax_breakdown['reported_total'], line_number)
-
-                    ####IMPUESTOS##########
-                    document_kind = tax_breakdown['document_kind']
-                    base_exento = tax_breakdown['base_exempt']
-                    if show_import_columns and base_exento and self._is_import_purchase_move(invoice):
-                        total_import_exempt += base_exento
-                    base_imponible = tax_breakdown['base_16']
-                    iva_16 = tax_breakdown['iva_16']
-                    alic_16 = tax_breakdown['alic_16']
-                    base_imponible_8 = tax_breakdown['base_8']
-                    iva_8 = tax_breakdown['iva_8']
-                    alic_8 = tax_breakdown['alic_8']
-                    base_imponible_15 = tax_breakdown['base_15']
-                    iva_15 = tax_breakdown['iva_15']
-                    alic_15 = tax_breakdown['alic_15']
-                    igtf_amount = invoice._get_igtf_amount_purchase()
-
-                    if document_kind == 'invoice':
-                        total_base_exento += base_exento
-                        total_base_imponible_16 += base_imponible
-                        total_iva_16 += iva_16
-                        total_base_imponible_8 += base_imponible_8
-                        total_iva_8 += iva_8
-                        total_base_imponible_15 += base_imponible_15
-                        total_iva_15 += iva_15
-                    elif document_kind == 'credit_note':
-                        total_base_exento_credito += base_exento
-                        total_nota_credito_16 += base_imponible
-                        total_nota_credito_iva_16 += iva_16
-                        total_nota_credito_8 += base_imponible_8
-                        total_nota_credito_iva_8 += iva_8
-                        total_nota_credito_15 += base_imponible_15
-                        total_nota_credito_iva_15 += iva_15
-                    else:
-                        total_base_exento_debito += base_exento
-                        total_nota_debito_16 += base_imponible
-                        total_nota_debito_iva_16 += iva_16
-                        total_nota_debito_8 += base_imponible_8
-                        total_nota_debito_iva_8 += iva_8
-                        total_nota_debito_15 += base_imponible_15
-                        total_nota_debito_iva_15 += iva_15
-
-                    #########
-                    """ Totales """
-                    c_total_base_exento += base_exento if base_exento else 0.00
-                    c_total_base_imponible_16 += base_imponible if base_imponible else 0.00
-                    c_total_iva_16 += iva_16 if iva_16 else 0.00
-                    c_total_base_imponible_8 += base_imponible_8 if base_imponible_8 else 0.00
-                    c_total_iva_8 += iva_8 if iva_8 else 0.00
-                    c_total_base_imponible_15 += base_imponible_15 if base_imponible_15 else 0.00
-                    c_total_iva_15 += iva_15 if iva_15 else 0.00
-                    c_total_igtf += igtf_amount if igtf_amount else 0.00
-                    c_total_withhlding_iva = total_iva_16_retenido if total_iva_16_retenido else 0.00
-
-
-                    # Compras Exento
-                    sheet.write(row, 12, base_exento, line_number)
-
-                    #IMPORTACIONES
-                    # Base Imponible
-                    sheet.write(row, 13, 0, line_number)
-                    # % Alic
-                    sheet.write(row, 14, '', line_number)
-                    #Imp. IVA
-                    sheet.write(row, 15, 0, line_number)
-
-                    #Compras internas
-                    # Base Imponible
-                    sheet.write(row, 16, base_imponible, line_number)
-                    # % Alic
-                    sheet.write(row, 17, alic_16, line_number)
-                    #Imp. IVA
-                    sheet.write(row, 18, iva_16, line_number)
-
-                    #IVA 8%
-                    # Base Imponible
-                    sheet.write(row, 19, base_imponible_8, line_number)
-                    # % Alic
-                    sheet.write(row, 20, alic_8, line_number)
-                    #Imp. IVA
-                    sheet.write(row, 21, iva_8, line_number)
-
-                    #IVA 15%
-                    # Base Imponible
-                    sheet.write(row, 22, base_imponible_15, line_number)
-                    # % Alic
-                    sheet.write(row, 23, alic_15, line_number)
-                    #Imp. IVA
-                    sheet.write(row, 24, iva_15, line_number)
-                    
-
-                    #Retenciones
-                    sheet.write(row, 25, 0, line_number)
-                    ###### IGTF
-                    sheet.write(row, 26, igtf_amount, line_number)
-
-                    
-                elif obj.type == 'sale':
-                    # Asegurar que comparamos fechas con fechas (invoice puede tener datetime)
-                    inv_date = self._get_sale_invoice_ledger_date(invoice)
-                    if not inv_date:
-                        continue  # Salta facturas sin fecha válida
-                    if date_reference <= inv_date:
-                        while date_reference < inv_date:
-                            # usar índice por fecha cuando esté disponible
-                            coincident_date = retenciones_by_date.get(date_reference, []) if 'retenciones_by_date' in locals() else [tup for tup in retenciones if date_reference == tup.date]
-                            if coincident_date:
-                                for reten in list(coincident_date):
-                                    amount_reten = self._get_sale_withholding_signed_amount(reten)
-                                    total_iva_16_retenido += amount_reten
-                                    i += 1
-                                    # contador de la factura
-                                    sheet.write(row, 0, i, line)
-                                    # codigo fecha
-                                    sheet.write(row, 1, reten.date or 'FALSE', date_line)
-                                    # tipo de documento
-                                    sheet.write(row, 2, 'Retención', line)
-
-                                    sheet.write(row, 3, '', line)
-                                    sheet.write(row, 4, '', line)
-                                    # Documento afectado
-                                    sheet.write(row, 5, self._get_withholding_docs_text(reten, "name"), line)
-                                    # Numero de comrpobante
-                                    sheet.write(row, 6, reten.name, line)
-                                    # nombre del partner
-                                    sheet.write(row, 7, reten.partner_id.name or 'FALSE', line)
-                                    # Rif del cliente
-                                    sheet.write(row, 8, '%s-%s' % (reten.partner_id. \
-                                        l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                                        reten.partner_id.vat or 'FALSE'), line)
-                                    sheet.write(row, 9, '', line)
-                                    sheet.write(row, 10, '', line)
-                                    sheet.write(row, 11, '', line)
-                                    sheet.write(row, 12, '', line)
-                                    sheet.write(row, 13, '', line)
-                                    sheet.write(row, 14, '', line)
-                                    sheet.write(row, 15, '', line)
-                                    sheet.write(row, 16, '', line)
-                                    sheet.write(row, 17, '', line)
-                                    sheet.write(row, 18, '', line)
-                                    sheet.write(row, 19, '', line)
-                                    sheet.write(row, 20, '', line)
-                                    sheet.write(row, 21, '', line)
-                                    sheet.write(row, 22, '', line)
-                                    sheet.write(row, 23, '', line)
-                                    sheet.write(row, 24, '', line)
-                                    sheet.write(row, 25, '', line)
-                                    sheet.write(row, 26, '', line)
-                                    sheet.write(row, 27, '', line)
-                                    sheet.write(row, 34, amount_reten, line_number)
-                                    sheet.write(row, 35, '', line)
-                                    # mantener listas sincronizadas sin fallar si el elemento
-                                    # ya fue eliminado por otra rama del flujo
-                                    try:
-                                        retenciones.remove(reten)
-                                    except ValueError:
-                                        pass
-                                    try:
-                                        retenciones_by_date[date_reference].remove(reten)
-                                        if not retenciones_by_date[date_reference]:
-                                            del retenciones_by_date[date_reference]
-                                    except Exception:
-                                        pass
-                                    row +=1
-                            # avanzar la fecha siempre para no reprocesar el mismo día
-                            date_reference += timedelta(days=1)
-                    
-                    i += 1
-
-                    # contador de la factura
-                    sheet.write(row, 0, i, line)
-                    # codigo fecha
-                    sheet.write(row, 1, invoice.l10n_ve_invoice_date or invoice.invoice_date or 'FALSE', date_time_line)
-                    # tipo de documento
-                    
-                    if invoice.move_type == 'out_invoice' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Factura', line)
-                    elif invoice.move_type == 'out_invoice' and invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Debito', line)
-                    elif invoice.move_type == 'out_refund' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Credito', line)
-                    elif invoice.move_type == 'in_invoice':
-                        sheet.write(row, 2, 'Factura', line)
-                    elif invoice.move_type == 'in_refund' and not invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Credito', line)
-                    elif invoice.move_type == 'in_refund' and invoice.debit_origin_id:
-                        sheet.write(row, 2, 'Nota de Debito', line)
-
-                    # Número de Documento
-                    sheet.write(row, 3, invoice._get_name_vat_ledger() or 'FALSE', line)
-                    # Número de Control
-                    sheet.write(row, 4, invoice.l10n_ve_control_number or 'FALSE', line)
-
-                    # Factura cancelada
-                    if invoice.state == 'cancel':
-                        sheet.write(row, 5, '', line)
-                        sheet.write(row, 6, '', line)
-                        sheet.write(row, 7, 'ANULADA', line)
-
-                    
-                    else:
-                        # Número Factura Afectada si es de debito o credito
-                        if invoice.move_type == 'out_refund':
-                            if invoice.reversed_entry_id:
-                                sheet.write(row, 5, invoice._get_reverse_name_vat_ledger(), line)
-                            else:
-                                sheet.write(row, 5, '', line)
-                        elif invoice.debit_origin_id:
-                            sheet.write(row, 5, invoice._get_debit_name_vat_ledger(), line)
-                        else:
-                            sheet.write(row, 5, '', line)
-                        sheet.write(row, 6, '', line)
-                        # nombre del partner
-                        sheet.write(row, 7, invoice.partner_id.name or 'FALSE', line)
-                        # Rif del cliente
-                        sheet.write(row, 8, '%s-%s' % (invoice.partner_id. \
-                            l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                            invoice.partner_id.vat or 'FALSE'), line)
-
-                        # Total Ventas Bs.Incluyendo IVA
-                        if invoice.state != 'cancel':
-                            sheet.write(row, 9, invoice.amount_total_signed, line_number)
-                        else:
-                            sheet.write(row, 9, '0', line)
-                        
-                        #Ventas por cuentas de tercero
-                        sheet.write(row, 10, '', line)
-                        sheet.write(row, 11, '', line)
-                        sheet.write(row, 12, '', line)
-                        sheet.write(row, 13, '', line)
-
-
-                        # sheet.write(row, 9, invoice.amount_untaxed_signed, line)
-                        # Impuesto IVA Bs.
-                        # sheet.write(row, 10, invoice.amount_tax_signed, line)
-                        # if invoice.amount_tax_signed == 0:
-                        #     sheet.write(row, 8, 'Exento', line)
-                        # else:
-                        #     sheet.write(row, 8, '16', line)
-
-                        
-                        #############################
-
-                        ####IMPUESTOS##########
-                        
-                        tax_breakdown = self._get_move_vat_breakdown(invoice)
-                        document_kind = tax_breakdown['document_kind']
-                        base_exento = tax_breakdown['base_exempt']
-                        base_imponible = tax_breakdown['base_16']
-                        iva_16 = tax_breakdown['iva_16']
-                        alic_16 = tax_breakdown['alic_16']
-                        base_imponible_8 = tax_breakdown['base_8']
-                        iva_8 = tax_breakdown['iva_8']
-                        alic_8 = tax_breakdown['alic_8']
-                        base_imponible_15 = tax_breakdown['base_15']
-                        iva_15 = tax_breakdown['iva_15']
-                        alic_15 = tax_breakdown['alic_15']
-
-                        if document_kind == 'invoice':
-                            total_base_exento += base_exento
-                            total_base_imponible_16 += base_imponible
-                            total_iva_16 += iva_16
-                            total_base_imponible_8 += base_imponible_8
-                            total_iva_8 += iva_8
-                            total_base_imponible_15 += base_imponible_15
-                            total_iva_15 += iva_15
-                        elif document_kind == 'credit_note':
-                            total_base_exento_credito += base_exento
-                            total_nota_credito_16 += base_imponible
-                            total_nota_credito_iva_16 += iva_16
-                            total_nota_credito_8 += base_imponible_8
-                            total_nota_credito_iva_8 += iva_8
-                            total_nota_credito_15 += base_imponible_15
-                            total_nota_credito_iva_15 += iva_15
-                        else:
-                            total_base_exento_debito += base_exento
-                            total_nota_debito_16 += base_imponible
-                            total_nota_debito_iva_16 += iva_16
-                            total_nota_debito_8 += base_imponible_8
-                            total_nota_debito_iva_8 += iva_8
-                            total_nota_debito_15 += base_imponible_15
-                            total_nota_debito_iva_15 += iva_15
-                        
-                        #Contribuyentes
-                        if invoice.partner_id.l10n_latam_identification_type_id.is_vat:
-                            total_base_exento_contribuyente += base_exento if base_exento else 0.00
-                            total_base_imponible_contribuyente_16 += base_imponible if base_imponible else 0.00
-                            total_iva_contribuyente_16 += iva_16 if iva_16 else 0.00
-                            total_base_imponible_contribuyente_8 += base_imponible_8 if base_imponible_8 else 0.00
-                            total_iva_contribuyente_8 += iva_8 if iva_8 else 0.00
-                            total_base_imponible_contribuyente_15 += base_imponible_15 if base_imponible_15 else 0.00
-                            total_iva_contribuyente_15 += iva_15 if iva_15 else 0.00
-
-                            sheet.write(row, 14, base_exento, line_number)
-                            sheet.write(row, 15, base_imponible, line_number)
-                            sheet.write(row, 16, alic_16, line_number)
-                            sheet.write(row, 17, iva_16, line_number)
-                            sheet.write(row, 18, base_imponible_8, line_number)
-                            sheet.write(row, 19, alic_8, line_number)
-                            sheet.write(row, 20, iva_8, line_number)
-                            sheet.write(row, 21, base_imponible_15, line_number)
-                            sheet.write(row, 22, alic_15, line_number)
-                            sheet.write(row, 23, iva_15, line_number)
-
-                            sheet.write(row, 24, '', line)
-                            sheet.write(row, 25, '', line)
-                            sheet.write(row, 26, '', line)
-                            sheet.write(row, 27, '', line)
-                            sheet.write(row, 28, '', line)
-                            sheet.write(row, 29, '', line)
-                            sheet.write(row, 30, '', line)
-                            sheet.write(row, 31, '', line)
-                            sheet.write(row, 32, '', line)
-                            sheet.write(row, 33, '', line)
-
-                        #No contribuyentes
-                        else:
-
-                            total_base_exento_no_contribuyente += base_exento if base_exento else 0.00
-                            total_base_imponible_no_contribuyente_16 += base_imponible if base_imponible else 0.00
-                            total_iva_no_contribuyente_16 += iva_16 if iva_16 else 0.00
-                            total_base_imponible_no_contribuyente_8 += base_imponible_8 if base_imponible_8 else 0.00
-                            total_iva_no_contribuyente_8 += iva_8 if iva_8 else 0.00
-                            total_base_imponible_no_contribuyente_15 += base_imponible_15 if base_imponible_15 else 0.00
-                            total_iva_no_contribuyente_15 += iva_15 if iva_15 else 0.00
-
-                            sheet.write(row, 14, '', line)
-                            sheet.write(row, 15, '', line)
-                            sheet.write(row, 16, '', line)
-                            sheet.write(row, 17, '', line)
-                            sheet.write(row, 18, '', line)
-                            sheet.write(row, 19, '', line)
-                            sheet.write(row, 20, '', line)
-                            sheet.write(row, 21, '', line)
-                            sheet.write(row, 22, '', line)
-                            sheet.write(row, 23, '', line)
-
-
-                            sheet.write(row, 24, base_exento, line_number)
-                            sheet.write(row, 25, base_imponible, line_number)
-                            sheet.write(row, 26, alic_16, line_number)
-                            sheet.write(row, 27, iva_16, line_number)
-                            sheet.write(row, 28, base_imponible_8, line_number)
-                            sheet.write(row, 29, alic_8, line_number)
-                            sheet.write(row, 30, iva_8, line_number)
-                            sheet.write(row, 31, base_imponible_15, line_number)
-                            sheet.write(row, 32, alic_15, line_number)
-                            sheet.write(row, 33, iva_15, line_number)
-                            # sheet.write(row, 27, iva, line)
-                    
-                        
-                         #IGTF
-            
-                        igtf_amount = 0
-                        # if invoice.payment_group_ids:
-                        #     payments = invoice.payment_group_ids.mapped('payment_ids')
-                        #     if payments and 'is_igtf' in self.env['account.payment']._fields:
-                        #         payments_with_igtf = payments.filtered(lambda x: x.is_igtf)
-                        #         for pay in payments_with_igtf:
-                        #             igtf_amount += pay.igtf_amount_signed
-                        #total_igtf += igtf_amount
-                        total_igtf += invoice._get_igtf_amount()
-                        sheet.write(row, 34, '', line_number)
-                        sheet.write(row, 35, invoice._get_igtf_amount() , line_number)
-                row += 1
-
-            if obj.type == 'purchase':
-                for reten in retenciones:
-                    amount_reten = self._get_purchase_withholding_signed_amount(reten)
-                    total_iva_16_retenido += amount_reten
-                    i += 1
-                    # codigo 
-                    sheet.write(row, 0, i, line)
-                    # fecha
-                    sheet.write(row, 1, reten.date, date_line)
-                    # tipo de documento
-                    sheet.write(row, 2, 'Retención', line)
-                    sheet.write(row, 3, '', line)
-                    sheet.write(row, 4, '', line)
-                    # Numero de comrpobante
-                    sheet.write(row, 5, reten.name, line)
-                    # Documento afectado
-                    sheet.write(row, 6, self._get_withholding_docs_text(reten, "ref"), line)
-                    sheet.write(row, 7, '', line)
-                    sheet.write(row, 8, '', line)
-                    # Nombre
-                    sheet.write(row, 9, reten.partner_id.name, line)
-                    # RIF
-                    sheet.write(row, 10, '%s-%s' % (reten.partner_id. \
-                        l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                        reten.partner_id.vat or 'FALSE'), line)
-                    #Total
-                    sheet.write(row, 11, '', line_number)
-                    # Compras Exento
-                    sheet.write(row, 12, '', line_number)
-
-                    #IMPORTACIONES
-                    # Base Imponible
-                    sheet.write(row, 13, '', line_number)
-                    # % Alic
-                    sheet.write(row, 14, '', line_number)
-                    #Imp. IVA
-                    sheet.write(row, 15, '', line_number)
-
-                    #Compras internas
-                    # Base Imponible
-                    sheet.write(row, 16, '', line_number)
-                    # % Alic
-                    sheet.write(row, 17, '', line_number)
-                    #Imp. IVA
-                    sheet.write(row, 18, '', line_number)
-
-                    #IVA 8%
-                    # Base Imponible
-                    sheet.write(row, 19, '', line_number)
-                    # % Alic
-                    sheet.write(row, 20, '', line_number)
-                    #Imp. IVA
-                    sheet.write(row, 21, '', line_number)
-
-                        #IVA 15%
-                    # Base Imponible
-                    sheet.write(row, 22, '', line_number)
-                    # % Alic
-                    sheet.write(row, 23, '', line_number)
-                    #Imp. IVA
-                    sheet.write(row, 24, '', line_number)
-                    
-                    #Retenciones
-                    sheet.write(row, 25, amount_reten, line_number)
-                    ###### IGTF
-                    sheet.write(row, 26, '', line_number)
-                    # No eliminar elementos de la lista mientras se itera
-                    row +=1
-
-            elif len(retenciones) >= 1 and obj.type == 'sale':
-                for reten in sorted(retenciones, key=lambda x: x.payment_id.date):
-                    amount_reten = self._get_sale_withholding_signed_amount(reten)
-                    total_iva_16_retenido += amount_reten
-                    i += 1
-                    # contador de la factura
-                    sheet.write(row, 0, i, line)
-                    # codigo fecha
-                    sheet.write(row, 1, reten.date or 'FALSE', date_line)
-                    # tipo de documento
-                    sheet.write(row, 2, 'Retención', line)
-
-                    sheet.write(row, 3, '', line)
-                    sheet.write(row, 4, '', line)
-                    # Documento afectado
-                    sheet.write(row, 5, self._get_withholding_docs_text(reten, "name"), line)
-                    # Numero de comprobante
-                    sheet.write(row, 6, reten.name, line)
-                    # nombre del partner
-                    sheet.write(row, 7, reten.payment_id.partner_id.name or 'FALSE', line)
-                    # Rif del cliente
-                    sheet.write(row, 8, '%s-%s' % (reten.payment_id.partner_id. \
-                        l10n_latam_identification_type_id.l10n_ve_code or 'FALSE',
-                        reten.payment_id.partner_id.vat or 'FALSE'), line)
-                    sheet.write(row, 9, '', line)
-                    sheet.write(row, 10, '', line)
-                    sheet.write(row, 11, '', line)
-                    sheet.write(row, 12, '', line)
-                    sheet.write(row, 13, '', line)
-                    sheet.write(row, 14, '', line)
-                    sheet.write(row, 15, '', line)
-                    sheet.write(row, 16, '', line)
-                    sheet.write(row, 17, '', line)
-                    sheet.write(row, 18, '', line)
-                    sheet.write(row, 19, '', line)
-                    sheet.write(row, 20, '', line)
-                    sheet.write(row, 21, '', line)
-                    sheet.write(row, 22, '', line)
-                    sheet.write(row, 23, '', line)
-                    sheet.write(row, 24, '', line)
-                    sheet.write(row, 25, '', line)
-                    sheet.write(row, 26, '', line)
-                    sheet.write(row, 28, '', line)
-                    sheet.write(row, 29, '', line)
-                    sheet.write(row, 30, '', line)
-                    sheet.write(row, 31, '', line)
-                    sheet.write(row, 32, '', line)
-                    sheet.write(row, 33, '', line)
-                    sheet.write(row, 34, amount_reten, line_number)
-                    sheet.write(row, 35, '', line)
-                    retenciones.remove(reten)
-                    row +=1
-
-            if obj.type == 'sale':
-                # Totales de "Ventas por cuenta de terceros" (K, L, N)
-                # usando los acumulados de contribuyentes y no contribuyentes.
-                sheet.write((row), 10, 0, line_total)
-                sheet.write((row), 11, 0, line_total)
-                sheet.write((row), 13, 0, line_total)
-
-                sheet.write((row), 14, total_base_exento_contribuyente, line_total)
-                sheet.write((row), 15, total_base_imponible_contribuyente_16, line_total)
-                sheet.write((row), 17, total_iva_contribuyente_16, line_total)
-                sheet.write((row), 18, total_base_imponible_contribuyente_8, line_total)
-                sheet.write((row), 20, total_iva_contribuyente_8, line_total)
-                sheet.write((row), 21, total_base_imponible_contribuyente_15, line_total)
-                sheet.write((row), 23, total_iva_contribuyente_15, line_total)
-
-                sheet.write((row), 24, total_base_exento_no_contribuyente, line_total)
-                sheet.write((row), 25, total_base_imponible_no_contribuyente_16, line_total)
-                sheet.write((row), 27, total_iva_no_contribuyente_16, line_total)
-                sheet.write((row), 28, total_base_imponible_no_contribuyente_8, line_total)
-                sheet.write((row), 30, total_iva_no_contribuyente_8, line_total)
-                sheet.write((row), 31, total_base_imponible_no_contribuyente_15, line_total)
-                sheet.write((row), 33, total_iva_no_contribuyente_15, line_total)
-                sheet.write((row), 34, total_iva_16_retenido, line_total)
-                sheet.write((row), 35, total_igtf, line_total)
-                
-                # RESUMEN DE LOS TOTALES VENTAS
-                row +=5
-                sheet.merge_range('J%s:M%s' % (str(row+1), str(row+1)), 'RESUMEN GENERAL', cell_format_2)
-                sheet.write((row), 13, 'Base Imponible', cell_format_1)
-                sheet.write((row), 14, 'Débito fiscal', cell_format_1)
-                sheet.write((row), 15, 'IVA Retenido', cell_format_1)
-                sheet.write((row), 16, 'IGTF percibido', cell_format_1)
-
-                sheet.merge_range('J%s:M%s' % (str(row+2), str(row+2)),  'Total Ventas Internas No Gravadas', title_style)
-                sheet.write((row+1), 13, round(total_base_exento_contribuyente + total_base_exento_no_contribuyente ,2), line_number)
-                sheet.write((row+1), 14, 0, line_number)
-                sheet.write((row+1), 15, 0, line_number)
-                sheet.write((row+1), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+3), str(row+3)),  'Total Nota de Credito No Gravadas', title_style)
-                sheet.write((row+2), 13, round(total_base_exento_credito,2), line_number)
-                sheet.write((row+2), 14, 0, line_number)
-                sheet.write((row+2), 15, 0, line_number)
-                sheet.write((row+2), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+4), str(row+4)),  'Total Nota de Debito No Gravadas', title_style)
-                sheet.write((row+3), 13, round(total_base_exento_debito,2), line_number)
-                sheet.write((row+3), 14, 0, line_number)
-                sheet.write((row+3), 15, 0, line_number)
-                sheet.write((row+3), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+5), str(row+5)), 'Total Ventas de Exportación ', title_style)
-                sheet.write((row+4), 13, 0, line_number)
-                sheet.write((row+4), 14, 0, line_number)
-                sheet.write((row+4), 15, 0, line_number)
-                sheet.write((row+4), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+6), str(row+6)), 'Total Ventas Internas afectadas sólo alícuota general 16.00%', title_style)
-                sheet.write((row+5), 13, round(total_base_imponible_contribuyente_16 + total_base_imponible_no_contribuyente_16 - total_nota_credito_16 - total_nota_debito_16,2), line_number)
-                sheet.write((row+5), 14, total_iva_16, line_number)
-                sheet.write((row+5), 15, total_iva_16_retenido, line_number)
-                sheet.write((row+5), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+7), str(row+7)), 'Total Ventas Internas afectadas sólo alícuota reducida 8.00%', title_style)
-                sheet.write((row+6), 13, round(total_base_imponible_contribuyente_8 + total_base_imponible_no_contribuyente_8 - total_nota_credito_8 - total_nota_debito_8,2), line_number)
-                sheet.write((row+6), 14, total_iva_8, line_number)
-                sheet.write((row+6), 15, 0, line_number)
-                sheet.write((row+6), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+8), str(row+8)), 'Total Ventas Internas afectadas  más adicional 15.00%', title_style)
-                sheet.write((row+7), 13, round(total_base_imponible_contribuyente_15 + total_base_imponible_no_contribuyente_15 - total_nota_credito_15 - total_nota_debito_15,2), line_number)
-                sheet.write((row+7), 14, total_iva_15, line_number)
-                sheet.write((row+7), 15, 0, line_number)
-                sheet.write((row+7), 16, '', line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+9), str(row+9)), 'Total Notas de Crédito o Devoluciones aplicadas en Ventas 16%', title_style)
-                sheet.write((row+8), 13, total_nota_credito_16,line_number)
-                sheet.write((row+8), 14, total_nota_credito_iva_16,line_number)
-                sheet.write((row+8), 15, '',line_number)
-                sheet.write((row+8), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+10), str(row+10)), 'Total Notas de Crédito o Devoluciones aplicadas en Ventas 8%', title_style)
-                sheet.write((row+9), 13, total_nota_credito_8,line_number)
-                sheet.write((row+9), 14, total_nota_credito_iva_8,line_number)
-                sheet.write((row+9), 15, '',line_number)
-                sheet.write((row+9), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+11), str(row+11)), 'Total Notas de Crédito o Devoluciones aplicadas en Ventas 15%', title_style)
-                sheet.write((row+10), 13, total_nota_credito_15,line_number)
-                sheet.write((row+10), 14, total_nota_credito_iva_15,line_number)
-                sheet.write((row+10), 15, '',line_number)
-                sheet.write((row+10), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+12), str(row+12)), 'Total Notas de Débito o recargos aplicadas en Ventas 16%:', title_style)
-                sheet.write((row+11), 13, total_nota_debito_16,line_number)
-                sheet.write((row+11), 14, total_nota_debito_iva_16,line_number)
-                sheet.write((row+11), 15, '',line_number)
-                sheet.write((row+11), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+13), str(row+13)), 'Total Notas de Débito o recargos aplicadas en Ventas 8%:', title_style)
-                sheet.write((row+12), 13, total_nota_debito_8,line_number)
-                sheet.write((row+12), 14, total_nota_debito_iva_8,line_number)
-                sheet.write((row+12), 15, '',line_number)
-                sheet.write((row+12), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+14), str(row+14)), 'Total Notas de Débito o recargos aplicadas en Ventas 15%:', title_style)
-                sheet.write((row+13), 13, total_nota_debito_15,line_number)
-                sheet.write((row+13), 14, total_nota_debito_iva_15,line_number)
-                sheet.write((row+13), 15, '',line_number)
-                sheet.write((row+13), 16, '',line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+15), str(row+15)), 'Total:', title_style)
-                sheet.write((row+14), 13, total_base_exento_contribuyente + total_base_exento_no_contribuyente + total_base_imponible_contribuyente_16 + total_base_imponible_no_contribuyente_16\
-                        + total_base_imponible_contribuyente_8 + total_base_imponible_no_contribuyente_8 \
-                        + total_base_imponible_contribuyente_15 + total_base_imponible_no_contribuyente_15
-                              + total_base_exento_credito \
-                                    + total_base_exento_debito,line_number)
-                sheet.write((row+14), 14, (total_iva_16 + total_iva_8 + total_iva_15 + \
-                    total_nota_credito_iva_16 + total_nota_credito_iva_8 + total_nota_credito_iva_15 + \
-                        total_nota_debito_iva_16 + total_nota_debito_iva_8 + total_nota_debito_iva_15),line_number)
-                sheet.write((row+14), 15, total_iva_16_retenido,line_number)
-                sheet.write((row+14), 16, total_igtf,line_number)
-
-            # Totales de compras
-            else:
-                
-                sheet.write((row), 12, c_total_base_exento, line_total)
-                sheet.write((row), 16, c_total_base_imponible_16, line_total)
-                sheet.write((row), 18, c_total_iva_16, line_total)
-                sheet.write((row), 19, c_total_base_imponible_8, line_total)
-                sheet.write((row), 21, c_total_iva_8, line_total)
-                sheet.write((row), 22, c_total_base_imponible_15, line_total)
-                sheet.write((row), 24, c_total_iva_15, line_total)
-                sheet.write((row), 25, total_iva_16_retenido, line_total)
-                sheet.write((row), 26, c_total_igtf, line_total)
-
-
-                row += 5
-                sheet.merge_range('J%s:M%s' % (str(row + 1), str(row + 1)), 'RESUMEN GENERAL', cell_format_2)
-                sheet.write((row), 13, 'Base Imponible', cell_format_1)
-                sheet.write((row), 14, 'Crédito  fiscal', cell_format_1)
-                sheet.write((row), 15, 'IVA retenido por el comprador', cell_format_1)
-                sheet.write((row), 16, 'IVA retenido a terceros', cell_format_1)
-                sheet.write((row), 17, 'IGTF', cell_format_1)
-
-                sheet.merge_range('J%s:M%s' % (str(row + 2), str(row + 2)), 'Total Compras Internas NO Gravadas',
-                                  title_style)
-                sheet.write((row + 1), 13, c_total_base_exento, line_number)
-                sheet.write((row + 1), 14, 0, line_number)
-                sheet.write((row + 1), 15, 0, line_number)
-                sheet.write((row + 1), 16, 0, line_number)
-                sheet.write((row + 1), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 3), str(row + 3)), 'Total Notas de Credito NO Gravadas',
-                                  title_style)
-                sheet.write((row + 2), 13, total_base_exento_credito, line_number)
-                sheet.write((row + 2), 14, 0, line_number)
-                sheet.write((row + 2), 15, 0, line_number)
-                sheet.write((row + 2), 16, 0, line_number)
-                sheet.write((row + 2), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 4), str(row + 4)), 'Total Notas de Debito NO Gravadas',
-                                  title_style)
-                sheet.write((row + 3), 13, total_base_exento_debito, line_number)
-                sheet.write((row + 3), 14, 0, line_number)
-                sheet.write((row + 3), 15, 0, line_number)
-                sheet.write((row + 3), 16, 0, line_number)
-                sheet.write((row + 3), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 5), str(row + 5)), 'Total Compras de Importaciòn', title_style)
-                sheet.write((row + 4), 13, 0, line_number)
-                sheet.write((row + 4), 14, 0, line_number)
-                sheet.write((row + 4), 15, 0, line_number)
-                sheet.write((row + 4), 16, 0, line_number)
-                sheet.write((row + 4), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 6), str(row + 6)),
-                                  'Total Compras Internas afectadas sólo alícuota general 16.00', title_style)
-                sheet.write((row + 5), 13, round(c_total_base_imponible_16,2), line_number)
-                sheet.write((row + 5), 14, c_total_iva_16, line_number)
-                sheet.write((row + 5), 15, total_iva_16_retenido, line_number)
-                sheet.write((row + 5), 16, total_iva_16_igtf, line_number)
-                sheet.write((row + 5), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 7), str(row + 7)),
-                                  'Total Compras Internas afectadas sólo alícuota reducida 8.00', title_style)
-                sheet.write((row + 6), 13, c_total_base_imponible_8, line_number)
-                sheet.write((row + 6), 14, c_total_iva_8, line_number)
-                sheet.write((row + 6), 15, 0, line_number)
-                sheet.write((row + 6), 16, 0, line_number)
-                sheet.write((row + 6), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row + 8), str(row + 8)),
-                                  'Total Compras Internas afectadas por alícuota general más adicional 15.00', title_style)
-                sheet.write((row + 7), 13, c_total_base_imponible_15, line_number)
-                sheet.write((row + 7), 14, c_total_iva_15, line_number)
-                sheet.write((row + 7), 15, 0, line_number)
-                sheet.write((row + 7), 16, 0, line_number)
-                sheet.write((row + 7), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+9), str(row+9)), 'Total Notas de Crédito o Devoluciones aplicadas en Compras 16%', title_style)
-                sheet.write((row+8), 13, total_nota_credito_16, line_number)
-                sheet.write((row+8), 14, total_nota_credito_iva_16, line_number)
-                sheet.write((row+8), 15, 0, line_number)
-                sheet.write((row+8), 16, 0, line_number)
-                sheet.write((row + 8), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+10), str(row+10)), 'Total Notas de Crédito o Devoluciones aplicadas en Compras 8%', title_style)
-                sheet.write((row+9), 13, total_nota_credito_8, line_number)
-                sheet.write((row+9), 14, total_nota_credito_iva_8, line_number)
-                sheet.write((row+9), 15, 0, line_number)
-                sheet.write((row+9), 16, 0, line_number)
-                sheet.write((row + 9), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+11), str(row+11)), 'Total Notas de Crédito o Devoluciones aplicadas en Compras 15%', title_style)
-                sheet.write((row+10), 13, total_nota_credito_15, line_number)
-                sheet.write((row+10), 14, total_nota_credito_iva_15, line_number)
-                sheet.write((row+10), 15, 0, line_number)
-                sheet.write((row+10), 16, 0, line_number)
-                sheet.write((row + 10), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+12), str(row+12)), 'Total Notas de Débito o recargos aplicadas en Compras 16%:', title_style)
-                sheet.write((row+11), 13, total_nota_debito_16, line_number)
-                sheet.write((row+11), 14, total_nota_debito_iva_16, line_number)
-                sheet.write((row+11), 15, 0, line_number)
-                sheet.write((row+11), 16, 0, line_number)
-                sheet.write((row+11), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+13), str(row+13)), 'Total Notas de Débito o recargos aplicadas en Compras 8%:', title_style)
-                sheet.write((row+12), 13, total_nota_debito_8, line_number)
-                sheet.write((row+12), 14, total_nota_debito_iva_8, line_number)
-                sheet.write((row+12), 15, 0, line_number)
-                sheet.write((row+12), 16, 0, line_number)
-                sheet.write((row +12), 17, 0, line_number)
-                sheet.merge_range('J%s:M%s' % (str(row+14), str(row+14)), 'Total Notas de Débito o recargos aplicadas en Compras 15%:', title_style)
-                sheet.write((row+13), 13, total_nota_debito_15, line_number)
-                sheet.write((row+13), 14, total_nota_debito_iva_15, line_number)
-                sheet.write((row+13), 15, 0, line_number)
-                sheet.write((row+13), 16, 0, line_number)
-                sheet.write((row +13), 17, 0, line_number)
-                summary_total_row = row + 14
-                total_import_exempt = self._round_book_amount(total_import_exempt)
-                if total_import_exempt:
-                    sheet.merge_range(summary_total_row, 9, summary_total_row, 12,
-                                      'Total Importaciones Exentas', title_style)
-                    sheet.write(summary_total_row, 13, total_import_exempt, line_number)
-                    for column in range(14, 18):
-                        sheet.write(summary_total_row, column, 0, line_number)
-                    summary_total_row += 1
-
-                sheet.merge_range(summary_total_row, 9, summary_total_row, 12, 'Total:', title_style)
-                sheet.write(summary_total_row, 13, round(c_total_base_exento + c_total_base_imponible_16 \
-                    + c_total_base_imponible_8+c_total_base_imponible_15+total_nota_credito_16+\
-                        + total_nota_credito_8 + total_nota_credito_15 +total_nota_debito_16 + \
-                            + total_nota_debito_8 + total_nota_debito_15 + total_base_exento_credito +\
-                                total_base_exento_debito ,2), line_number)
-                sheet.write(summary_total_row, 14, (c_total_iva_16 + c_total_iva_8 + c_total_iva_15 + \
-                    total_nota_credito_iva_16 + total_nota_credito_iva_8 + total_nota_credito_iva_15 + \
-                        total_nota_debito_iva_16 + total_nota_debito_iva_8 + total_nota_debito_iva_15), line_number)
-                sheet.write(summary_total_row, 15, total_iva_16_retenido, line_number)
-                sheet.write(summary_total_row, 16, total_iva_16_igtf, line_number)
-                sheet.write(summary_total_row, 17, c_total_igtf, line_number)
-
-            if show_import_columns:
-                self._apply_purchase_import_segmentation(
-                    sheet, obj, line_number, date_line, line_total, summary_total_row,
-                )
-
-    def _wrap_purchase_sheet(self, sheet):
-        """Insertar la columna "Fecha de planilla de Importación" en el
-        Libro IVA de compras, recorriendo hacia la derecha las columnas de
-        importaciones/compras internas que ya existen en el reporte base."""
-        state = {"summary_started": False}
-        original_write = sheet.write
-        original_merge_range = sheet.merge_range
-
-        def write(row, col, *args):
-            if isinstance(row, int) and isinstance(col, int) and args:
-                value = args[0]
-                if row == 4 and col == 8:
-                    original_write(
-                        4,
-                        8,
-                        "Fecha de planilla de Importaciòn",
-                        *args[1:],
-                    )
-                    return original_write(4, 9, value, *args[1:])
-                if row == 4 and col >= 9:
-                    return original_write(row, col + 1, *args)
-                if not state["summary_started"] and row >= 5 and col >= 8:
-                    return original_write(row, col + 1, *args)
-            return original_write(row, col, *args)
-
-        def merge_range(*args):
-            if args and isinstance(args[0], str):
-                if args[0] == "N4:P4":
-                    return original_merge_range("O4:Q4", *args[1:])
-                if args[0] == "Q4:Z4":
-                    return original_merge_range("R4:AA4", *args[1:])
-                if len(args) > 1 and args[1] == "RESUMEN GENERAL":
-                    state["summary_started"] = True
-            return original_merge_range(*args)
-
-        sheet.write = write
-        sheet.merge_range = merge_range
-
     def _is_import_purchase_move(self, move):
-        partner = move.partner_id.with_company(move.company_id)
-        commercial_partner = partner.commercial_partner_id.with_company(move.company_id)
-        return bool(
-            partner.l10n_ve_vat_ledger_import_purchase
-            or commercial_partner.l10n_ve_vat_ledger_import_purchase
-        )
+        return move.l10n_ve_purchase_type == 'import'
 
-    def _purchase_invoice_rows(self, ledger):
-        row = 5
-        date_reference = ledger.date_from
-        retentions_by_date = {}
-        retentions = list(self._get_report_withholdings(ledger))
-        for retention in retentions:
-            retentions_by_date.setdefault(retention.date, []).append(retention)
-        invoices = sorted(
-            [move for move in self._get_purchase_book_invoices(ledger) if move.invoice_date],
-            key=lambda move: move.invoice_date,
-        )
-        invoice_rows = []
+    def _get_purchase_book_invoices(self, invoices):
+        return invoices.filtered(lambda move: any(
+            line.display_type == 'product' and line.tax_ids
+            for line in move.invoice_line_ids
+        ))
 
-        for invoice in invoices:
-            if date_reference <= invoice.invoice_date:
-                while date_reference < invoice.invoice_date:
-                    for retention in list(retentions_by_date.get(date_reference, [])):
-                        if retention in retentions:
-                            retentions.remove(retention)
-                        row += 1
-                    date_reference += timedelta(days=1)
-            invoice_rows.append((invoice, row))
-            row += 1
+    def _get_purchase_book_amounts(self, move, sign):
+        excluded_balance = exempt_balance = 0.0
+        for line in move.invoice_line_ids.filtered(lambda line: line.display_type == 'product'):
+            if not line.tax_ids:
+                excluded_balance += line.balance
+                continue
+            taxes = line.tax_ids.flatten_taxes_hierarchy()
+            if all(tax.amount == 0.0 for tax in taxes) and any(
+                tax.amount_type == 'percent' for tax in taxes
+            ):
+                exempt_balance += line.balance
 
-        row += len(retentions)
-        return invoice_rows, row
-
-    def _get_import_purchase_amounts(self, breakdown):
-        taxable_base = (
-            breakdown["base_16"] + breakdown["base_8"] + breakdown["base_15"]
-        )
-        tax_amount = (
-            breakdown["iva_16"] + breakdown["iva_8"] + breakdown["iva_15"]
-        )
-        rates = []
-        for rate, base_key, tax_key in (
-            ("16%", "base_16", "iva_16"),
-            ("8%", "base_8", "iva_8"),
-            ("15%", "base_15", "iva_15"),
-        ):
-            if breakdown[base_key] or breakdown[tax_key]:
-                rates.append(rate)
-        if len(rates) == 1:
-            rate_label = rates[0]
-        elif rates:
-            rate_label = "Varias"
-        else:
-            rate_label = ""
-        return taxable_base, tax_amount, rate_label
-
-    def _get_import_purchase_references(self, invoice):
-        return (
-            invoice.l10n_ve_importation_form_number or "",
-            invoice.l10n_ve_importation_form_date,
-            invoice.l10n_ve_importation_file_number or "",
-        )
-
-    def _get_purchase_totals(self, invoices):
-        totals = {
-            "internal_exempt": 0.0,
-            "internal_base_16": 0.0,
-            "internal_iva_16": 0.0,
-            "internal_base_8": 0.0,
-            "internal_iva_8": 0.0,
-            "internal_base_15": 0.0,
-            "internal_iva_15": 0.0,
-            "import_base": 0.0,
-            "import_exempt": 0.0,
-            "import_tax": 0.0,
-            "igtf": 0.0,
-            "credit_base_16": 0.0,
-            "credit_iva_16": 0.0,
-            "credit_base_8": 0.0,
-            "credit_iva_8": 0.0,
-            "credit_base_15": 0.0,
-            "credit_iva_15": 0.0,
-            "credit_exempt": 0.0,
-            "debit_base_16": 0.0,
-            "debit_iva_16": 0.0,
-            "debit_base_8": 0.0,
-            "debit_iva_8": 0.0,
-            "debit_base_15": 0.0,
-            "debit_iva_15": 0.0,
-            "debit_exempt": 0.0,
+        # Use posted balances in company currency and keep the fiscal sign for notes.
+        balance_sign = -sign if move.move_type == 'in_refund' else sign
+        return {
+            'base_exempt': self._round_book_amount(balance_sign * exempt_balance),
+            'reported_total': self._round_book_amount(-move.amount_total_signed - excluded_balance),
         }
 
-        for invoice in invoices:
-            breakdown = self._get_purchase_vat_breakdown(invoice)
-            totals["igtf"] += invoice._get_igtf_amount_purchase() or 0.0
+    def _get_purchase_stacked_vat_shares(self, move, rates_by_tax):
+        if not {15, 16}.issubset(rates_by_tax.values()):
+            return {}
+        base_lines, _tax_lines = move._get_rounded_base_and_tax_lines()
+        amounts = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+        for base_line in base_lines:
+            taxes = [
+                values for values in base_line['tax_details']['taxes_data']
+                if rates_by_tax.get(values['tax'].id) in (15, 16)
+            ]
+            stacked = {rates_by_tax[values['tax'].id] for values in taxes} == {15, 16}
+            for values in taxes:
+                totals = amounts[values['tax'].id, values['group'].id]
+                totals[0] += values['base_amount']
+                totals[1] += values['tax_amount']
+                if stacked:
+                    totals[2] += values['base_amount']
+                    totals[3] += values['tax_amount']
 
-            if self._is_import_purchase_move(invoice):
-                import_base, import_tax, __ = self._get_import_purchase_amounts(
-                    breakdown
-                )
-                totals["import_base"] += import_base
-                totals["import_exempt"] += breakdown["base_exempt"]
-                totals["import_tax"] += import_tax
+        currency = move.company_currency_id
+        return {
+            key: (stacked_base / base if not currency.is_zero(base) else 0.0,
+                  stacked_tax / tax if not currency.is_zero(tax) else 0.0)
+            for key, (base, tax, stacked_base, stacked_tax) in amounts.items()
+            if not currency.is_zero(stacked_base) or not currency.is_zero(stacked_tax)
+        }
+
+    def _get_purchase_vat_parts(self, move, cache):
+        if move.id in cache:
+            return cache[move.id]
+        tax_lines = move.line_ids.filtered(lambda line: line.tax_line_id.amount_type == 'percent')
+        rates_by_tax = {
+            tax.id: round(abs(tax.amount), 2) for tax in tax_lines.tax_line_id
+        }
+        stacked_shares = self._get_purchase_stacked_vat_shares(move, rates_by_tax)
+        currency = move.company_currency_id
+        parts = {}
+        for line in tax_lines:
+            rate = rates_by_tax[line.tax_line_id.id]
+            if rate not in PURCHASE_VAT_RATES:
                 continue
-
-            totals["internal_exempt"] += breakdown["base_exempt"]
-            totals["internal_base_16"] += breakdown["base_16"]
-            totals["internal_iva_16"] += breakdown["iva_16"]
-            totals["internal_base_8"] += breakdown["base_8"]
-            totals["internal_iva_8"] += breakdown["iva_8"]
-            totals["internal_base_15"] += breakdown["base_15"]
-            totals["internal_iva_15"] += breakdown["iva_15"]
-
-            if breakdown["document_kind"] == "credit_note":
-                totals["credit_exempt"] += breakdown["base_exempt"]
-                totals["credit_base_16"] += breakdown["base_16"]
-                totals["credit_iva_16"] += breakdown["iva_16"]
-                totals["credit_base_8"] += breakdown["base_8"]
-                totals["credit_iva_8"] += breakdown["iva_8"]
-                totals["credit_base_15"] += breakdown["base_15"]
-                totals["credit_iva_15"] += breakdown["iva_15"]
-            elif breakdown["document_kind"] == "debit_note":
-                totals["debit_exempt"] += breakdown["base_exempt"]
-                totals["debit_base_16"] += breakdown["base_16"]
-                totals["debit_iva_16"] += breakdown["iva_16"]
-                totals["debit_base_8"] += breakdown["base_8"]
-                totals["debit_iva_8"] += breakdown["iva_8"]
-                totals["debit_base_15"] += breakdown["base_15"]
-                totals["debit_iva_15"] += breakdown["iva_15"]
-
-        return totals
-
-    def _apply_purchase_import_segmentation(
-        self, sheet, ledger, line_number, date_line, line_total, summary_total_row,
-    ):
-        invoice_rows, total_row = self._purchase_invoice_rows(ledger)
-        invoices = [invoice for invoice, __ in invoice_rows]
-        totals = self._get_purchase_totals(invoices)
-
-        for invoice, row in invoice_rows:
-            if not self._is_import_purchase_move(invoice):
-                continue
-
-            breakdown = self._get_purchase_vat_breakdown(invoice)
-            import_base, import_tax, rate_label = self._get_import_purchase_amounts(
-                breakdown
-            )
-            import_form_number, import_form_date, import_file_number = (
-                self._get_import_purchase_references(invoice)
-            )
-
-            sheet.write(row, 7, import_form_number, line_number)
-            if import_form_date:
-                sheet.write_datetime(row, 8, import_form_date, date_line)
+            base = abs(line.tax_base_amount)
+            tax = abs(line.balance)
+            base_share, tax_share = stacked_shares.get((line.tax_line_id.id, line.group_tax_id.id), (0.0, 0.0))
+            stacked_base = currency.round(base * base_share)
+            if rate == 16 and (base_share or tax_share):
+                stacked_tax = currency.round(tax * tax_share)
+                parts[line.id] = [
+                    (16, base - stacked_base, tax - stacked_tax, {16}),
+                    ('additional', stacked_base, stacked_tax, {31}),
+                ]
+            elif rate == 15 and (base_share or tax_share):
+                # The overlapping base is already reported with the 16% part.
+                labels = {31}
+                if not currency.is_zero(base - stacked_base) or not currency.is_zero(tax * (1 - tax_share)):
+                    labels.add(15)
+                parts[line.id] = [('additional', base - stacked_base, tax, labels)]
             else:
-                sheet.write(row, 8, "", line_number)
-            sheet.write(row, 9, import_file_number, line_number)
-            sheet.write(row, 13, breakdown["base_exempt"], line_number)
-            sheet.write(row, 14, import_base, line_number)
-            sheet.write(row, 15, rate_label, line_number)
-            sheet.write(row, 16, import_tax, line_number)
-            sheet.write(row, 17, 0, line_number)
-            sheet.write(row, 18, "", line_number)
-            sheet.write(row, 19, 0, line_number)
-            sheet.write(row, 20, 0, line_number)
-            sheet.write(row, 21, "", line_number)
-            sheet.write(row, 22, 0, line_number)
-            sheet.write(row, 23, 0, line_number)
-            sheet.write(row, 24, "", line_number)
-            sheet.write(row, 25, 0, line_number)
+                parts[line.id] = [(PURCHASE_VAT_RATES[rate], base, tax, {int(rate)})]
 
-        sheet.write(total_row, 13, totals["internal_exempt"] + totals["import_exempt"], line_total)
-        sheet.write(total_row, 14, totals["import_base"], line_total)
-        sheet.write(total_row, 15, "", line_total)
-        sheet.write(total_row, 16, totals["import_tax"], line_total)
-        sheet.write(total_row, 17, totals["internal_base_16"], line_total)
-        sheet.write(total_row, 19, totals["internal_iva_16"], line_total)
-        sheet.write(total_row, 20, totals["internal_base_8"], line_total)
-        sheet.write(total_row, 22, totals["internal_iva_8"], line_total)
-        sheet.write(total_row, 23, totals["internal_base_15"], line_total)
-        sheet.write(total_row, 25, totals["internal_iva_15"], line_total)
-        sheet.write(total_row, 27, totals["igtf"], line_total)
+        cache[move.id] = parts
+        return parts
 
-        summary_row = total_row + 5
-        sheet.write(summary_row + 1, 13, totals["internal_exempt"], line_number)
-        sheet.write(summary_row + 2, 13, totals["credit_exempt"], line_number)
-        sheet.write(summary_row + 3, 13, totals["debit_exempt"], line_number)
-        sheet.write(summary_row + 4, 13, totals["import_base"], line_number)
-        sheet.write(summary_row + 4, 14, totals["import_tax"], line_number)
-        sheet.write(summary_row + 5, 13, round(totals["internal_base_16"], 2), line_number)
-        sheet.write(summary_row + 5, 14, totals["internal_iva_16"], line_number)
-        sheet.write(summary_row + 6, 13, totals["internal_base_8"], line_number)
-        sheet.write(summary_row + 6, 14, totals["internal_iva_8"], line_number)
-        sheet.write(summary_row + 7, 13, totals["internal_base_15"], line_number)
-        sheet.write(summary_row + 7, 14, totals["internal_iva_15"], line_number)
+    def _get_purchase_vat_breakdown(self, move, cache):
+        kind = self._get_vat_book_document_kind(move)
+        sign = -1 if kind == 'credit_note' else 1
+        amounts = {rate: [0.0, 0.0, set()] for rate in PURCHASE_VAT_BUCKETS}
+        for parts in self._get_purchase_vat_parts(move, cache).values():
+            for rate, base, tax, labels in parts:
+                amounts[rate][0] += sign * base
+                amounts[rate][1] += sign * tax
+                if base or tax:
+                    amounts[rate][2].update(labels)
 
-        self._write_purchase_note_summary(sheet, summary_row, totals, line_number, summary_total_row)
+        result = {
+            'document_kind': kind,
+            **self._get_purchase_book_amounts(move, sign),
+        }
+        for rate, (base, tax, labels) in amounts.items():
+            result['base_%s' % rate] = self._round_book_amount(base)
+            result['iva_%s' % rate] = self._round_book_amount(tax)
+            result['alic_%s' % rate] = ' / '.join('%s%%' % label for label in sorted(labels))
+        return result
 
-    def _write_purchase_note_summary(self, sheet, summary_row, totals, line_number, summary_total_row):
-        sheet.write(summary_row + 8, 13, totals["credit_base_16"], line_number)
-        sheet.write(summary_row + 8, 14, totals["credit_iva_16"], line_number)
-        sheet.write(summary_row + 9, 13, totals["credit_base_8"], line_number)
-        sheet.write(summary_row + 9, 14, totals["credit_iva_8"], line_number)
-        sheet.write(summary_row + 10, 13, totals["credit_base_15"], line_number)
-        sheet.write(summary_row + 10, 14, totals["credit_iva_15"], line_number)
-        sheet.write(summary_row + 11, 13, totals["debit_base_16"], line_number)
-        sheet.write(summary_row + 11, 14, totals["debit_iva_16"], line_number)
-        sheet.write(summary_row + 12, 13, totals["debit_base_8"], line_number)
-        sheet.write(summary_row + 12, 14, totals["debit_iva_8"], line_number)
-        sheet.write(summary_row + 13, 13, totals["debit_base_15"], line_number)
-        sheet.write(summary_row + 13, 14, totals["debit_iva_15"], line_number)
+    def _get_purchase_withholding_amounts(self, withholding, cache, sites=None):
+        currency = withholding.company_id.currency_id
+        amount = currency.round(abs(withholding.amount))
+        if not amount:
+            return {}
 
-        total_base = (
-            totals["internal_exempt"]
-            + totals["internal_base_16"]
-            + totals["internal_base_8"]
-            + totals["internal_base_15"]
-            + totals["import_base"]
-            + totals["import_exempt"]
-            + totals["credit_base_16"]
-            + totals["credit_base_8"]
-            + totals["credit_base_15"]
-            + totals["debit_base_16"]
-            + totals["debit_base_8"]
-            + totals["debit_base_15"]
-            + totals["credit_exempt"]
-            + totals["debit_exempt"]
+        move_types = ('in_invoice', 'in_refund')
+        companies = withholding.company_id if sites is None else sites
+        tax_lines = withholding.l10n_ve_move_line_taxes_ids
+        if not tax_lines:
+            moves = self.env['account.move'].search([
+                ('l10n_ve_withholding_ids', 'in', withholding.ids),
+                ('move_type', 'in', move_types),
+                ('state', '=', 'posted'),
+                ('company_id', 'in', companies.ids),
+            ])
+            tax_lines = moves.line_ids.filtered(
+                lambda line: line.id in self._get_purchase_vat_parts(line.move_id, cache)
+            )
+
+        weights = defaultdict(lambda: defaultdict(float))
+        incomplete = False
+        for line in tax_lines.sorted('id'):
+            move = line.move_id
+            if currency.is_zero(line.balance):
+                continue
+            if (move.move_type not in move_types or move.state != 'posted'
+                    or move.company_id not in companies or not move.l10n_ve_purchase_type):
+                incomplete = True
+                break
+            site = move._get_l10n_ve_purchase_site() if sites is not None else withholding.company_id
+            if site not in companies:
+                incomplete = True
+                break
+            parts = self._get_purchase_vat_parts(move, cache).get(line.id)
+            if not parts:
+                incomplete = True
+                break
+            kind = self._get_vat_book_document_kind(move)
+            scope = 'import' if self._is_import_purchase_move(move) else kind
+            sign = -1 if kind == 'credit_note' else 1
+            for rate, _base, tax, _labels in parts:
+                if tax:
+                    weights[scope, rate, sign][site.id] += abs(tax)
+
+        total_weight = sum(sum(site_weights.values()) for site_weights in weights.values())
+        if incomplete or not total_weight:
+            raise UserError(_(
+                'No se pudo desglosar la retención IVA %(number)s (ID %(id)s). '
+                'Revise sus apuntes de IVA vinculados y el tipo de compra de los documentos.',
+                number=withholding.name or '/',
+                id=withholding.id,
+            ))
+
+        # Keep each fiscal bucket's total while assigning its rounded shares to sites.
+        amounts = defaultdict(lambda: defaultdict(float))
+        allocated = weight_sum = 0.0
+        for (scope, rate, sign), site_weights in weights.items():
+            for site_id, weight in site_weights.items():
+                weight_sum += weight
+                cumulative = currency.round(amount * weight_sum / total_weight)
+                amounts[site_id][scope, rate] += sign * currency.round(cumulative - allocated)
+                allocated = cumulative
+        return amounts if sites is not None else amounts[withholding.company_id.id]
+
+    def _get_purchase_book_columns(self):
+        return [
+            ('operation', 'Nro Oper.'),
+            ('date', 'Fecha de la Factura o Documento'),
+            ('document_type', 'Tipo de Documento'),
+            ('document', 'Número de Documento'),
+            ('control', 'Número de Control'),
+            ('voucher', 'Número de Comprobante'),
+            ('affected_document', 'Número Factura Afectada'),
+            ('partner', 'Nombre o Razón Social'),
+            ('vat', 'RIF'),
+            ('total', 'Total Compras Bs. Incluyendo IVA.'),
+            ('import_exempt', 'Compras Exentas o Exoneradas (No Gravadas)'),
+            ('import_base', 'Base Imponible'),
+            ('import_rate', '% Alic.'),
+            ('import_tax', 'Imp. I.V.A.'),
+            ('internal_exempt', 'Compras internas exentas, exoneradas o no sujetas a IVA'),
+            ('base_16', 'Base Imponible'),
+            ('alic_16', 'Alícuota 16%'),
+            ('iva_16', 'Imp. I.V.A.'),
+            ('base_8', 'Base Imponible'),
+            ('alic_8', 'Alícuota 8%'),
+            ('iva_8', 'Imp. I.V.A.'),
+            ('base_additional', 'Base Imponible'),
+            ('alic_additional', PURCHASE_ADDITIONAL_LABEL),
+            ('iva_additional', 'Imp. I.V.A.'),
+            ('withheld', 'I.V.A. Retenido por el comprador'),
+        ]
+
+    def _get_purchase_book_lines(self, ledger, sites=None):
+        invoices, withholdings = ledger._get_purchase_book_source_data()
+        invoices = self._get_purchase_book_invoices(invoices)
+        unclassified = invoices.filtered(
+            lambda move: not move.l10n_ve_purchase_type
         )
-        total_tax = (
-            totals["internal_iva_16"]
-            + totals["internal_iva_8"]
-            + totals["internal_iva_15"]
-            + totals["import_tax"]
-            + totals["credit_iva_16"]
-            + totals["credit_iva_8"]
-            + totals["credit_iva_15"]
-            + totals["debit_iva_16"]
-            + totals["debit_iva_8"]
-            + totals["debit_iva_15"]
+        if unclassified:
+            raise UserError(_(
+                'Clasifique como Nacional o Importación las siguientes compras '
+                'antes de imprimir el libro: %s',
+                ', '.join('%s (ID %s)' % (move.display_name, move.id)
+                          for move in unclassified[:10]),
+            ))
+        missing_forms = invoices.filtered(
+            lambda move: self._is_import_purchase_move(move)
+            and not (move.l10n_ve_importation_form_number or '').strip()
         )
-        sheet.write(summary_total_row, 13, round(total_base, 2), line_number)
-        sheet.write(summary_total_row, 14, total_tax, line_number)
-        sheet.write(summary_total_row, 17, totals["igtf"], line_number)
+        if missing_forms:
+            raise UserError(_(
+                'Registre el número de planilla aduanera de las siguientes '
+                'importaciones antes de imprimir el libro: %s',
+                ', '.join('%s (ID %s)' % (move.display_name, move.id)
+                          for move in missing_forms[:10]),
+            ))
+
+        lines = []
+        vat_parts_cache = {}
+        labels = {
+            'invoice': 'Factura',
+            'credit_note': 'Nota de Crédito',
+            'debit_note': 'Nota de Débito',
+        }
+        for move in invoices:
+            site = move._get_l10n_ve_purchase_site() if sites is not None else move.company_id
+            if sites is not None and site not in sites:
+                raise UserError(_(
+                    'La sede de compra de %(invoice)s (ID %(id)s) no pertenece a este consolidado.',
+                    invoice=move.display_name, id=move.id,
+                ))
+            breakdown = self._get_purchase_vat_breakdown(move, vat_parts_cache)
+            is_import = self._is_import_purchase_move(move)
+            origin = move.debit_origin_id or move.reversed_entry_id
+            partner = move.partner_id
+            values = {
+                'date': move.invoice_date or move.date,
+                'document_type': labels[breakdown['document_kind']],
+                'document': (move.l10n_ve_importation_form_number or '').strip()
+                if is_import else (move.ref or ''),
+                'control': move.l10n_ve_control_number or '',
+                'affected_document': origin.ref or '' if origin else '',
+                'partner': 'Importación' if is_import else (partner.name or ''),
+                'vat': '%s-%s' % (
+                    partner.l10n_latam_identification_type_id.l10n_ve_code or '',
+                    partner.vat or '',
+                ),
+                'total': breakdown['reported_total'],
+                'internal_exempt': 0.0 if is_import else breakdown['base_exempt'],
+                'import_exempt': breakdown['base_exempt'] if is_import else 0.0,
+                'import_base': 0.0,
+                'import_rate': '',
+                'import_tax': 0.0,
+                'withheld': 0.0,
+            }
+            rates = []
+            for rate in PURCHASE_VAT_BUCKETS:
+                base_key, tax_key, rate_key = (
+                    'base_%s' % rate, 'iva_%s' % rate, 'alic_%s' % rate
+                )
+                values[base_key] = 0.0 if is_import else breakdown[base_key]
+                values[tax_key] = 0.0 if is_import else breakdown[tax_key]
+                values[rate_key] = '' if is_import else breakdown[rate_key]
+                if is_import:
+                    values['import_base'] += breakdown[base_key]
+                    values['import_tax'] += breakdown[tax_key]
+                    if breakdown[rate_key]:
+                        rates.append(breakdown[rate_key])
+            values['import_rate'] = rates[0] if len(rates) == 1 else ('Varias' if rates else '')
+            lines.append({
+                'values': values, 'id': move.id, 'kind': 'invoice',
+                'is_import': is_import, 'breakdown': breakdown, 'site_id': site.id,
+            })
+
+        for retention in withholdings:
+            partner = retention.partner_id
+            amounts = self._get_purchase_withholding_amounts(retention, vat_parts_cache, sites=sites)
+            if sites is None:
+                amounts = {retention.company_id.id: amounts}
+            for site_id, distribution in amounts.items():
+                lines.append({
+                    'values': {
+                        'date': retention.date or retention.payment_id.date,
+                        'document_type': 'Retención',
+                        'voucher': retention.name or '',
+                        'partner': partner.name or '',
+                        'vat': '%s-%s' % (
+                            partner.l10n_latam_identification_type_id.l10n_ve_code or '',
+                            partner.vat or '',
+                        ),
+                        'withheld': self._round_book_amount(sum(distribution.values())),
+                    },
+                    'id': retention.id, 'kind': 'withholding', 'distribution': distribution,
+                    'site_id': site_id,
+                })
+        return sorted(lines, key=lambda line: (
+            line['values']['date'], line['kind'], line['id'], line['site_id'],
+        ))
+
+    def _generate_purchase_xlsx_report(self, workbook, ledger):
+        ledger = ledger.with_context(ledger._get_sale_book_context())
+        report = self.with_context(ledger.env.context)
+        if ledger.sale_book_scope != 'consolidated':
+            lines = report._get_purchase_book_lines(ledger)
+            return report._write_purchase_book_sheet(workbook, ledger, ledger.company_id, lines, ledger.name[:31])
+
+        sites = ledger.env.companies
+        site_names = {site.id: site.name for site in sites}
+        site_names[ledger.company_id.id] = _('Principal')
+        lines = report._get_purchase_book_lines(ledger, sites=sites)
+        lines_by_site = defaultdict(list)
+        for line in lines:
+            line['values']['branch'] = site_names[line['site_id']]
+            lines_by_site[line['site_id']].append(line)
+
+        report._write_purchase_book_sheet(
+            workbook, ledger, ledger.company_id, lines, _('Consolidado'), consolidated=True,
+        )
+        for site in sites:
+            report._write_purchase_book_sheet(
+                workbook, ledger, site, lines_by_site[site.id], site_names[site.id],
+            )
+
+    def _write_purchase_book_sheet(self, workbook, ledger, company, lines, sheet_name, consolidated=False):
+        columns = self._get_purchase_book_columns()
+        if consolidated:
+            columns.insert(2, ('branch', _('Principal / sucursal')))
+        positions = {key: index for index, (key, label) in enumerate(columns)}
+        base_name = sub(r"[\[\]:*?/\\]", " ", sheet_name)[:31].strip(" '") or _('Compras')
+        used_names = {sheet.get_name().casefold() for sheet in workbook.worksheets()}
+        candidate = base_name
+        ordinal = 2
+        while candidate.casefold() in used_names:
+            suffix = ' (%s)' % ordinal
+            candidate = base_name[:31 - len(suffix)] + suffix
+            ordinal += 1
+        sheet = workbook.add_worksheet(candidate)
+        header = workbook.add_format({
+            'bold': True, 'border': 1, 'align': 'center', 'valign': 'vcenter',
+            'fg_color': '#a64d79', 'font_color': 'white', 'text_wrap': True,
+        })
+        title = workbook.add_format({'bold': True, 'border': 1})
+        text = workbook.add_format({'border': 1, 'align': 'center'})
+        number = workbook.add_format({
+            'border': 1, 'align': 'center', 'num_format': '#,##0.00',
+        })
+        date = workbook.add_format({
+            'border': 1, 'align': 'center', 'num_format': 'dd-mm-yyyy',
+        })
+        total_format = workbook.add_format({
+            'border': 1, 'bold': True, 'fg_color': '#f0f0f0',
+            'num_format': '#,##0.00',
+        })
+        numeric_keys = {
+            'total', 'internal_exempt', 'import_exempt', 'import_base',
+            'import_tax', 'base_16', 'iva_16', 'base_8', 'iva_8',
+            'base_additional', 'iva_additional', 'withheld',
+        }
+        for key, column in positions.items():
+            width = 9 if key == 'operation' else 20
+            if key in ('partner', 'branch'):
+                width = 38
+            elif key in numeric_keys:
+                width = 24
+            sheet.set_column(column, column, width)
+        sheet.merge_range('A1:D1', company.name, title)
+        sheet.merge_range('A2:D2', '%s-%s' % (
+            company.l10n_latam_identification_type_id.l10n_ve_code or '',
+            company.vat or '',
+        ), title)
+        sheet.merge_range('A3:G3', ', '.join(filter(None, (
+            company.street, company.city, company.state_id.name,
+        ))), title)
+        sheet.merge_range('A4:D4', ledger.name, title)
+        sheet.merge_range(3, positions['import_exempt'], 3,
+                          positions['import_tax'], 'Importaciones', header)
+        sheet.merge_range(3, positions['internal_exempt'], 3,
+                          positions['iva_additional'], 'Compras Internas', header)
+        sheet.set_row(4, 65)
+        for column, (key, label) in enumerate(columns):
+            sheet.write(4, column, label, header)
+
+        totals = dict.fromkeys(numeric_keys, 0.0)
+        for row, entry in enumerate(lines, start=5):
+            values = entry['values']
+            for column, (key, label) in enumerate(columns):
+                value = row - 4 if key == 'operation' else values.get(key, '')
+                style = date if key == 'date' else (number if key in numeric_keys else text)
+                sheet.write(row, column, value, style)
+                if key in numeric_keys and isinstance(value, (int, float)):
+                    totals[key] += value
+
+        total_row = 5 + len(lines)
+        for column, (key, label) in enumerate(columns):
+            value = 'TOTAL' if key == 'partner' else (
+                self._round_book_amount(totals[key]) if key in totals else ''
+            )
+            sheet.write(total_row, column, value, total_format)
+        self._write_purchase_book_summary(
+            sheet, total_row + 5, positions, lines,
+            header, title, number, total_format,
+        )
+
+    def _write_purchase_book_summary(
+        self, sheet, row, positions, lines, header, title, number, total_format
+    ):
+        label_column = positions['partner']
+        total_column = positions['import_base']
+        base_column = total_column + 1
+        tax_column = base_column + 1
+        withheld_column = base_column + 2
+        third_party_column = base_column + 3
+        sheet.merge_range(row, label_column, row, total_column - 1,
+                          'RESUMEN GENERAL', header)
+        for column, label in (
+            (total_column, 'Total Compras Incluyendo IVA'),
+            (base_column, 'Base Imponible'),
+            (tax_column, 'Crédito fiscal'),
+            (withheld_column, 'IVA retenido por el comprador'),
+            (third_party_column, 'IVA retenido a terceros'),
+        ):
+            sheet.write(row, column, label, header)
+
+        amounts = defaultdict(lambda: [0.0, 0.0, 0.0])
+        for entry in lines:
+            if entry['kind'] == 'withholding':
+                for key, withheld in entry['distribution'].items():
+                    amounts[key][2] += withheld
+                continue
+            scope = 'import' if entry['is_import'] else entry['breakdown']['document_kind']
+            breakdown = entry['breakdown']
+            for rate in ('exempt', *PURCHASE_VAT_BUCKETS):
+                base_key = 'base_exempt' if rate == 'exempt' else 'base_%s' % rate
+                bucket = amounts[scope, rate]
+                bucket[0] += breakdown[base_key]
+                if rate != 'exempt':
+                    bucket[1] += breakdown['iva_%s' % rate]
+
+        summary = [
+            ('Total Compras Internas NO Gravadas', amounts['invoice', 'exempt']),
+            ('Total Notas de Crédito NO Gravadas', amounts['credit_note', 'exempt']),
+            ('Total Notas de Débito NO Gravadas', amounts['debit_note', 'exempt']),
+            ('Total Importaciones Exentas o Exoneradas', amounts['import', 'exempt']),
+            ('Total Compras de Importación Gravadas', tuple(
+                sum(amounts['import', rate][index] for rate in PURCHASE_VAT_BUCKETS)
+                for index in (0, 1, 2)
+            )),
+        ]
+        for kind, label in (
+            ('invoice', 'Total Compras Internas'),
+            ('credit_note', 'Total Notas de Crédito aplicadas en Compras'),
+            ('debit_note', 'Total Notas de Débito aplicadas en Compras'),
+        ):
+            for rate in PURCHASE_VAT_BUCKETS:
+                suffix = PURCHASE_ADDITIONAL_LABEL if rate == 'additional' else '%s%%' % rate
+                summary.append(('%s %s' % (label, suffix), amounts[kind, rate]))
+
+        summary.append(('Total', tuple(
+            sum(values[index] for _label, values in summary) for index in (0, 1, 2)
+        )))
+        for offset, (label, (base, tax, withheld)) in enumerate(summary, start=1):
+            last_row = offset == len(summary)
+            style = total_format if last_row else number
+            sheet.merge_range(row + offset, label_column, row + offset,
+                              total_column - 1, label, total_format if last_row else title)
+            sheet.write(row + offset, total_column, self._round_book_amount(base + tax), style)
+            sheet.write(row + offset, base_column, self._round_book_amount(base), style)
+            sheet.write(row + offset, tax_column, self._round_book_amount(tax), style)
+            sheet.write(row + offset, withheld_column, self._round_book_amount(withheld), style)
+            sheet.write(row + offset, third_party_column, 0, style)
+
+    def generate_xlsx_report(self, workbook, data, account_vat):
+        for ledger in account_vat:
+            if ledger.type == 'purchase':
+                self._generate_purchase_xlsx_report(workbook, ledger)
+            else:
+                self._generate_sale_xlsx_report(workbook, ledger)
